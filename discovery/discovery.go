@@ -13,9 +13,13 @@ import (
 // They also include the affected resources where available. Kubernetes and
 // registry read failures retain their underlying error.
 var (
-	ErrMissingClaim         = errors.New("expected PVC is missing")
+	// ErrMissingClaim indicates that discovery found evidence for an expected
+	// PVC but the claim was absent.
+	ErrMissingClaim = errors.New("expected PVC is missing")
+	// ErrConflictingOwnership indicates incompatible evidence about an owner.
 	ErrConflictingOwnership = errors.New("conflicting PVC ownership")
-	ErrUnsupportedBlockPVC  = errors.New("block PVC is unsupported")
+	// ErrUnsupportedBlockPVC indicates a selected PVC with volume mode Block.
+	ErrUnsupportedBlockPVC = errors.New("block PVC is unsupported")
 )
 
 // Discovery inventories migration claims in one Kubernetes namespace per query.
@@ -38,8 +42,11 @@ type Discovery interface {
 type Category string
 
 const (
-	DoguV2    Category = "doguv2"
-	DoguV3    Category = "doguv3"
+	// DoguV2 selects the local-registry path for legacy dogus.
+	DoguV2 Category = "doguv2"
+	// DoguV3 selects dogus with an explicit V3 declaration on their CRs.
+	DoguV3 Category = "doguv3"
+	// Component selects components explicitly enabled for migration.
 	Component Category = "component"
 )
 
@@ -48,7 +55,9 @@ const (
 type OwnerType string
 
 const (
-	OwnerDogu      OwnerType = "dogu"
+	// OwnerDogu identifies a V2 or V3 dogu in a claim key.
+	OwnerDogu OwnerType = "dogu"
+	// OwnerComponent identifies a platform component in a claim key.
 	OwnerComponent OwnerType = "component"
 )
 
