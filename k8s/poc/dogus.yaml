@@ -10,6 +10,7 @@ metadata:
     k8s.cloudogu.com/dogu.name: nexus
 spec:
   name: nexus
-  doguNamespace: official
+  doguNamespace: testing
   doguApiVersion: v3
-  version: 3.96.4-2
+  version: 3.96.4-3
+ 
