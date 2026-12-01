@@ -13,24 +13,28 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// query accumulates claims and caches cluster reads for one namespace or pod
-// lookup. Callers discard it if any required read or validation fails.
+// query accumulates claims and findings and caches cluster reads for one
+// namespace or pod lookup. Callers discard it on required read or validation failures.
 type query struct {
-	reader     *reader
-	ctx        context.Context
-	namespace  string
-	claims     map[string]*Claim
-	pvcs       map[string]*corev1.PersistentVolumeClaim
-	pvcsListed bool
-	releases   map[string]releaseManifest
+	reader      *reader
+	ctx         context.Context
+	namespace   string
+	claims      map[string]*Claim
+	claimOwners map[string]ClaimKey
+	pvcs        map[string]*corev1.PersistentVolumeClaim
+	pvcsListed  bool
+	releases    map[string]releaseManifest
+	findings    []Finding
 }
 
 // newQuery creates isolated state for a single discovery request.
 func (r *reader) newQuery(ctx context.Context, namespace string) *query {
 	return &query{
 		reader: r, ctx: ctx, namespace: namespace,
-		claims: map[string]*Claim{}, pvcs: map[string]*corev1.PersistentVolumeClaim{},
-		releases: map[string]releaseManifest{},
+		claims:      map[string]*Claim{},
+		claimOwners: map[string]ClaimKey{},
+		pvcs:        map[string]*corev1.PersistentVolumeClaim{},
+		releases:    map[string]releaseManifest{},
 	}
 }
 
@@ -104,31 +108,30 @@ func (q *query) workloadOwner(work workload, owners []ownerCandidate) (*ownerCan
 }
 
 // collectExplicitClaim validates an explicit workload PVC reference and adds
-// it only when the ownership rules for its category are satisfied.
+// it only when the ownership rules for its category are satisfied. Findings
+// for unsupported workloads require an existing PVC.
 func (q *query) collectExplicitClaim(owner ownerCandidate, work workload, name string) error {
+	var declaredBackupScope bool
 	if owner.Category != DoguV2 {
 		// A mount can point to an existingClaim. Require a release declaration
 		// before treating the reference as an expected migration claim.
-		declared, err := q.releaseDeclaresClaim(work, name)
+		marked, declared, err := q.releaseClaim(work, name)
 		if err != nil || !declared {
 			return err
 		}
+		declaredBackupScope = marked
 	}
 	pvc, err := q.getPVC(name)
 	if err != nil {
 		return fmt.Errorf("%s %q volume references PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
 	}
 	if pvc == nil {
-		return missingClaim(owner, work, name)
-	}
-	if owner.Category != DoguV2 {
-		expectedRelease := work.meta.Annotations[helmReleaseName]
-		actualRelease := pvc.Annotations[helmReleaseName]
-		actualNamespace := pvc.Annotations[helmReleaseNamespace]
-		if (actualRelease != "" && actualRelease != expectedRelease) || (actualNamespace != "" && actualNamespace != q.namespace) {
-			return fmt.Errorf("%w: PVC %q is declared by release %s/%s but has release annotations %s/%s",
-				ErrConflictingOwnership, name, q.namespace, expectedRelease, actualNamespace, actualRelease)
+		// In the absence of a component PVC, the manifest provides the
+		// evidence that the claim is expected to be in migration scope.
+		if !work.supported() || (owner.Category == Component && !declaredBackupScope) {
+			return nil
 		}
+		return missingClaim(owner, work, name)
 	}
 	return q.addClaim(owner, work, pvc, nil)
 }
@@ -263,8 +266,8 @@ func (o ownerCandidate) validateClaimLabels(pvc *corev1.PersistentVolumeClaim) e
 	return nil
 }
 
-// addClaim applies category-specific selection, validates the selected PVC,
-// and records each distinct workload that references it.
+// addClaim applies category-specific selection and validates the selected PVC.
+// It records supported workload references and reports unsupported ones.
 func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.PersistentVolumeClaim, ordinal *int32) error {
 	var selected bool
 	var err error
@@ -282,6 +285,33 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 	if err != nil || !selected {
 		return err
 	}
+	if ordinal == nil && owner.Category != DoguV2 {
+		// Check the selected standalone claim against the release. Generated
+		// claims have StatefulSet template provenance instead.
+		expectedRelease := work.meta.Annotations[helmReleaseName]
+		actualRelease := pvc.Annotations[helmReleaseName]
+		actualNamespace := pvc.Annotations[helmReleaseNamespace]
+		if (actualRelease != "" && actualRelease != expectedRelease) || (actualNamespace != "" && actualNamespace != q.namespace) {
+			return fmt.Errorf("%w: PVC %q is declared by release %s/%s but has release annotations %s/%s",
+				ErrConflictingOwnership, pvc.Name, q.namespace, expectedRelease, actualNamespace, actualRelease)
+		}
+	}
+	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
+	// Track ownership even for findings. An unsupported controller can still
+	// supply evidence that contradicts a claim's canonical owner.
+	if previous, found := q.claimOwners[pvc.Name]; found && previous != key {
+		return fmt.Errorf("%w: PVC %q is claimed by %s %q and %s %q",
+			ErrConflictingOwnership, pvc.Name, previous.OwnerType, previous.OwnerName, key.OwnerType, key.OwnerName)
+	}
+	q.claimOwners[pvc.Name] = key
+	if !work.supported() {
+		q.findings = append(q.findings, Finding{
+			Resources: []ResourceRef{work.ref, {Kind: "PersistentVolumeClaim", Name: pvc.Name}},
+			Message: fmt.Sprintf("unsupported %s %q references migration candidate PVC %q for %s %q",
+				work.ref.Kind, work.ref.Name, pvc.Name, owner.Category, owner.Name),
+		})
+		return nil
+	}
 	if ordinal != nil {
 		// Name matching finds retained StatefulSet claims. If Kubernetes also
 		// recorded the owning StatefulSet, its identity must agree.
@@ -295,16 +325,10 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == corev1.PersistentVolumeBlock {
 		return fmt.Errorf("%w: PVC %q for %s %q on %s %q", ErrUnsupportedBlockPVC, pvc.Name, owner.Category, owner.Name, work.ref.Kind, work.ref.Name)
 	}
-	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
-	// Index by PVC name so competing canonical owners cannot create separate
-	// entries for the same namespace resource.
 	claim := q.claims[pvc.Name]
 	if claim == nil {
 		claim = &Claim{ClaimKey: key}
 		q.claims[pvc.Name] = claim
-	} else if claim.ClaimKey != key {
-		return fmt.Errorf("%w: PVC %q is claimed by %s %q and %s %q",
-			ErrConflictingOwnership, pvc.Name, claim.OwnerType, claim.OwnerName, key.OwnerType, key.OwnerName)
 	}
 	for i := range claim.Workloads {
 		if claim.Workloads[i].Workload == work.ref {

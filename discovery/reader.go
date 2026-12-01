@@ -45,7 +45,8 @@ type Kubernetes interface {
 }
 
 // New constructs a Discovery using the supplied Kubernetes and CES clients.
-// The dynamic client preserves the Dogu API version field on V3 clusters.
+// The dynamic client reads CES resources and inspects unsupported built-in
+// workloads. It preserves the Dogu API version field on V3 clusters.
 func New(kube Kubernetes, ces dynamic.Interface) Discovery {
 	return &reader{kube: kube, ces: ces}
 }
@@ -192,6 +193,10 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 			return Inventory{}, err
 		}
 	}
+	if err := query.collectUnsupported(owners); err != nil {
+		return Inventory{}, err
+	}
+	result.Findings = query.findings
 	// The workload templates define the inventory even if every pod is stopped.
 	if len(query.claims) > 0 {
 		if err := r.attachPods(ctx, namespace, query.claims, workloads); err != nil {
@@ -232,6 +237,15 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	query := r.newQuery(ctx, pod.Namespace)
 	if err := query.collect(*work, owners, pod); err != nil {
 		return PodSelection{}, err
+	}
+	// A diagnostic from a namespace inventory becomes a blocking error when
+	// asking for concrete mounts on that pod, since it cannot be exported.
+	if len(query.findings) > 0 {
+		messages := make([]string, 0, len(query.findings))
+		for _, finding := range query.findings {
+			messages = append(messages, finding.Message)
+		}
+		return PodSelection{}, fmt.Errorf("%w: Pod %q: %s", ErrUnsupportedWorkload, pod.Name, strings.Join(messages, ", "))
 	}
 	for _, volume := range pod.Spec.Volumes {
 		claim := volume.PersistentVolumeClaim

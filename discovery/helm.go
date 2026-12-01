@@ -25,26 +25,29 @@ const (
 	helmSecretType = "helm.sh/release.v1"
 )
 
-// releaseManifest indexes the supported resources in a deployed Helm revision.
+// releaseManifest indexes the workload and PVC declarations in a deployed
+// Helm revision. A value of true means the PVC declares backup-scope.
 type releaseManifest map[ResourceRef]bool
 
 // contains reports whether the release declares the resource.
 func (m releaseManifest) contains(ref ResourceRef) bool {
-	return m[ref]
+	_, found := m[ref]
+	return found
 }
 
-// releaseDeclaresClaim checks that the release named on the live workload
-// declares both that workload and the standalone PVC.
-func (q *query) releaseDeclaresClaim(work workload, name string) (bool, error) {
+// releaseClaim reports whether the release declares backup-scope on the PVC
+// and whether that release declares both the workload and the PVC.
+func (q *query) releaseClaim(work workload, name string) (marked, declared bool, err error) {
 	release := work.meta.Annotations[helmReleaseName]
 	if release == "" || work.meta.Annotations[helmReleaseNamespace] != q.namespace {
-		return false, nil
+		return false, false, nil
 	}
 	manifest, err := q.release(release)
 	if err != nil {
-		return false, fmt.Errorf("verify Helm ownership of %s %q and PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
+		return false, false, fmt.Errorf("verify Helm ownership of %s %q and PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
 	}
-	return manifest.contains(work.ref) && manifest.contains(ResourceRef{Kind: "PersistentVolumeClaim", Name: name}), nil
+	marked, found := manifest[ResourceRef{Kind: "PersistentVolumeClaim", Name: name}]
+	return marked, found && manifest.contains(work.ref), nil
 }
 
 // release finds and caches the highest deployed Helm revision stored as a
@@ -136,6 +139,7 @@ type manifestResource struct {
 	Metadata   struct {
 		Name      string
 		Namespace string
+		Labels    map[string]string
 	}
 	Items []manifestResource
 }
@@ -153,8 +157,16 @@ func (r manifestResource) addTo(manifest releaseManifest, namespace string) {
 		return
 	}
 	switch {
-	case r.APIVersion == "v1" && r.Kind == "PersistentVolumeClaim",
-		r.APIVersion == "apps/v1" && (r.Kind == deploymentKind || r.Kind == statefulSetKind):
-		manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = true
+	case r.APIVersion == "v1" && r.Kind == "PersistentVolumeClaim":
+		_, marked := r.Metadata.Labels[backupScopeLabel]
+		manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = marked
+	case r.APIVersion == "apps/v1" && (r.Kind == deploymentKind || r.Kind == statefulSetKind):
+		manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = false
+	default:
+		// Unsupported workloads still need release evidence before their PVCs
+		// can be reported as migration candidates.
+		if _, known := findUnsupportedKind(r.APIVersion, r.Kind); known {
+			manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = false
+		}
 	}
 }

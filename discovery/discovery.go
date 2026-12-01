@@ -20,6 +20,9 @@ var (
 	ErrConflictingOwnership = errors.New("conflicting PVC ownership")
 	// ErrUnsupportedBlockPVC indicates a selected PVC with volume mode Block.
 	ErrUnsupportedBlockPVC = errors.New("block PVC is unsupported")
+	// ErrUnsupportedWorkload indicates that a pod references a migration
+	// candidate through a workload without a supported export endpoint.
+	ErrUnsupportedWorkload = errors.New("workload kind is unsupported")
 )
 
 // Discovery inventories migration claims in one Kubernetes namespace per query.
@@ -28,12 +31,14 @@ var (
 type Discovery interface {
 	// Inventory follows the selected owners through their current workload and
 	// claim templates. It includes existing StatefulSet claims for inactive
-	// replicas and works when there are no running pods.
+	// replicas and works when there are no running pods. Migration candidates
+	// used by known unsupported controllers are returned as findings.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
 	// ResolvePod returns the selected claims that the pod actually references
 	// and that belong to its current workload. The pod must have a namespace
-	// and may come from an admission request before it has been stored.
+	// and may come from an admission request before it has been stored. A
+	// migration candidate on an unsupported controller returns ErrUnsupportedWorkload.
 	ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error)
 }
 

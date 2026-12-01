@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -108,6 +109,23 @@ func TestInventoryRejectsMissingReleaseClaimWithoutPartialResult(t *testing.T) {
 	require.Equal(t, Inventory{}, result)
 }
 
+// TestInventoryChecksScopeBeforeReportingMissingComponentClaim verifies that
+// only a component PVC declared with backup-scope is required when absent.
+func TestInventoryChecksScopeBeforeReportingMissingComponentClaim(t *testing.T) {
+	discovery, kube := testDiscovery(t)
+	claims := kube.CoreV1().PersistentVolumeClaims(testNamespace)
+	require.NoError(t, claims.Delete(t.Context(), "unmarked", metav1.DeleteOptions{}))
+	result, err := discovery.Inventory(t.Context(), testNamespace, Component)
+	require.NoError(t, err)
+	require.Len(t, result.Claims, 2)
+
+	require.NoError(t, claims.Delete(t.Context(), "lop-idp-usermgt", metav1.DeleteOptions{}))
+	result, err = discovery.Inventory(t.Context(), testNamespace, Component)
+	require.ErrorIs(t, err, ErrMissingClaim)
+	require.ErrorContains(t, err, "lop-idp-usermgt")
+	require.Equal(t, Inventory{}, result)
+}
+
 // TestLegacyDoguAPIIsUsedOnOlderClusters checks the fallback when the V3
 // endpoint is unavailable and verifies that the CR supplies the owner name.
 func TestLegacyDoguAPIIsUsedOnOlderClusters(t *testing.T) {
@@ -126,6 +144,132 @@ func TestLegacyDoguAPIIsUsedOnOlderClusters(t *testing.T) {
 	result, err := New(kube, ces).Inventory(t.Context(), testNamespace, DoguV2)
 	require.NoError(t, err)
 	require.Equal(t, []ClaimKey{{OwnerDogu, "legacy-cr", "legacy"}}, claimKeys(result))
+}
+
+// TestInventoryReportsUnsupportedWorkload checks that a current DaemonSet
+// template produces a finding only for its release-owned and opted-in PVC.
+func TestInventoryReportsUnsupportedWorkload(t *testing.T) {
+	discovery := unsupportedDiscovery(t)
+	result, err := discovery.Inventory(t.Context(), testNamespace, Component)
+	require.NoError(t, err)
+	require.Empty(t, result.Claims)
+	require.Len(t, result.Findings, 1)
+	require.Equal(t, []ResourceRef{{Kind: "DaemonSet", Name: "collector"}, {Kind: "PersistentVolumeClaim", Name: "collector-data"}}, result.Findings[0].Resources)
+	require.Contains(t, result.Findings[0].Message, "collector-cr")
+}
+
+// TestResolvePodRejectsUnsupportedMigrationClaim checks that a DaemonSet pod
+// cannot receive export mounts, while its unrelated mount remains ignored.
+func TestResolvePodRejectsUnsupportedMigrationClaim(t *testing.T) {
+	discovery := unsupportedDiscovery(t)
+	pod := &corev1.Pod{
+		ObjectMeta: meta("collector-pod"),
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{
+			volume("data", "collector-data"),
+			volume("foreign", "external"),
+		}},
+	}
+	pod.OwnerReferences = []metav1.OwnerReference{controllerRef("DaemonSet", "collector")}
+	result, err := discovery.ResolvePod(t.Context(), pod, Component)
+	require.ErrorIs(t, err, ErrUnsupportedWorkload)
+	require.ErrorContains(t, err, "collector-pod")
+	require.ErrorContains(t, err, "collector-data")
+	require.Equal(t, PodSelection{}, result)
+
+	pod.Spec.Volumes = pod.Spec.Volumes[1:]
+	result, err = discovery.ResolvePod(t.Context(), pod, Component)
+	require.NoError(t, err)
+	require.Empty(t, result.Volumes)
+}
+
+// TestInventoryDiscardsClaimsAfterReadFailure injects a pod list error after
+// claim discovery has succeeded.
+func TestInventoryDiscardsClaimsAfterReadFailure(t *testing.T) {
+	discovery, kube := testDiscovery(t)
+	readErr := errors.New("pod list failed")
+	kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, readErr
+	})
+	result, err := discovery.Inventory(t.Context(), testNamespace, DoguV3)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorContains(t, err, testNamespace)
+	require.Equal(t, Inventory{}, result)
+}
+
+// TestInventoryChecksStatefulSetStartOrdinal verifies the desired range for
+// a StatefulSet whose replica numbering starts above zero.
+func TestInventoryChecksStatefulSetStartOrdinal(t *testing.T) {
+	discovery, kube := testDiscovery(t)
+	sets := kube.AppsV1().StatefulSets(testNamespace)
+	ldap, err := sets.Get(t.Context(), "lop-idp-ldap", metav1.GetOptions{})
+	require.NoError(t, err)
+	ldap.Spec.Ordinals = &appsv1.StatefulSetOrdinals{Start: 2}
+	ldap.Spec.Replicas = ptr.To(int32(1))
+	_, err = sets.Update(t.Context(), ldap, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	result, err := discovery.Inventory(t.Context(), testNamespace, Component)
+	require.ErrorIs(t, err, ErrMissingClaim)
+	require.ErrorContains(t, err, "data-lop-idp-ldap-2")
+	require.Equal(t, Inventory{}, result)
+
+	claims := kube.CoreV1().PersistentVolumeClaims(testNamespace)
+	_, err = claims.Create(t.Context(), claim("data-lop-idp-ldap-2", map[string]string{backupScopeLabel: "ldap"}), metav1.CreateOptions{})
+	require.NoError(t, err)
+	result, err = discovery.Inventory(t.Context(), testNamespace, Component)
+	require.NoError(t, err)
+	require.Len(t, result.Claims, 3)
+	require.Equal(t, ptr.To(int32(0)), result.Claims[0].Workloads[0].Ordinal)
+	require.Equal(t, ptr.To(int32(2)), result.Claims[1].Workloads[0].Ordinal)
+}
+
+// TestInventoryRejectsBlockPVC checks the error identity and verifies that a
+// selected Block claim prevents a partial result.
+func TestInventoryRejectsBlockPVC(t *testing.T) {
+	discovery, kube := testDiscovery(t)
+	claims := kube.CoreV1().PersistentVolumeClaims(testNamespace)
+	pvc, err := claims.Get(t.Context(), "nexus-data", metav1.GetOptions{})
+	require.NoError(t, err)
+	pvc.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
+	_, err = claims.Update(t.Context(), pvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	result, err := discovery.Inventory(t.Context(), testNamespace)
+	require.ErrorIs(t, err, ErrUnsupportedBlockPVC)
+	require.ErrorContains(t, err, "nexus-data")
+	require.Equal(t, Inventory{}, result)
+}
+
+// unsupportedDiscovery builds a DaemonSet with one qualifying PVC, one
+// release-owned PVC without backup-scope, and one external claim.
+func unsupportedDiscovery(t *testing.T) Discovery {
+	t.Helper()
+	daemon := &appsv1.DaemonSet{
+		ObjectMeta: meta("collector"),
+		Spec: appsv1.DaemonSetSpec{
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{
+				volume("data", "collector-data"), volume("scratch", "scratch"), volume("external", "external"),
+			}}},
+		},
+	}
+	setRelease(&daemon.ObjectMeta, "collector")
+	workload, err := runtime.DefaultUnstructuredConverter.ToUnstructured(daemon)
+	require.NoError(t, err)
+	kind, known := findUnsupportedKind("apps/v1", "DaemonSet")
+	require.True(t, known)
+	obj := &unstructured.Unstructured{Object: workload}
+	obj.SetGroupVersionKind(kind.resource.GroupVersion().WithKind(kind.kind))
+
+	component := cesObject(componentResource, "Component", "collector-cr", map[string]any{"name": "collector"})
+	component.SetLabels(map[string]string{migrationLabel: "true"})
+	kube := kubefake.NewSimpleClientset(
+		claim("collector-data", map[string]string{backupScopeLabel: "collector"}),
+		claim("scratch", nil),
+		claim("external", map[string]string{backupScopeLabel: "external"}),
+		testRelease(t, "collector", ResourceRef{Kind: "DaemonSet", Name: "collector"},
+			ResourceRef{Kind: "PersistentVolumeClaim", Name: "collector-data"},
+			ResourceRef{Kind: "PersistentVolumeClaim", Name: "scratch"}),
+	)
+	return New(kube, fakeCES(component, obj))
 }
 
 // testDiscovery builds a mixed fake namespace and returns its discovery
@@ -167,9 +311,28 @@ func testDiscovery(t *testing.T) (Discovery, *kubefake.Clientset) {
 		testRelease(t, "nexus",
 			ResourceRef{deploymentKind, "nexus"}, ResourceRef{deploymentKind, "nexus-worker"},
 			ResourceRef{"PersistentVolumeClaim", "nexus-data"}, ResourceRef{"PersistentVolumeClaim", "nexus-orphan"}),
-		testRelease(t, "lop-idp",
-			ResourceRef{deploymentKind, "lop-idp-usermgt"}, ResourceRef{statefulSetKind, "lop-idp-ldap"},
-			ResourceRef{"PersistentVolumeClaim", "lop-idp-usermgt"}, ResourceRef{"PersistentVolumeClaim", "unmarked"}),
+		testReleaseManifest(t, "lop-idp", `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lop-idp-usermgt
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lop-idp-ldap
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lop-idp-usermgt
+  labels:
+    k8s.cloudogu.com/backup-scope: usermgt
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unmarked
+`),
 	)
 	nexus := cesObject(doguV3Resource, "Dogu", "nexus-cr", map[string]any{"name": "official/nexus", "doguApiVersion": "v3"})
 	lopIDP := cesObject(componentResource, "Component", "lop-idp-cr", map[string]any{"name": "lop-idp"})
@@ -228,7 +391,7 @@ func setRelease(meta *metav1.ObjectMeta, release string) {
 	meta.Annotations = map[string]string{helmReleaseName: release, helmReleaseNamespace: testNamespace}
 }
 
-// testRelease serializes the declared resources in Helm's deployed Secret format.
+// testRelease creates a deployed Helm Secret from unlabelled resource references.
 func testRelease(t *testing.T, name string, resources ...ResourceRef) *corev1.Secret {
 	t.Helper()
 	var manifest string
@@ -239,6 +402,12 @@ func testRelease(t *testing.T, name string, resources ...ResourceRef) *corev1.Se
 		}
 		manifest += fmt.Sprintf("---\napiVersion: %s\nkind: %s\nmetadata:\n  name: %s\n", apiVersion, resource.Kind, resource.Name)
 	}
+	return testReleaseManifest(t, name, manifest)
+}
+
+// testReleaseManifest serializes a rendered manifest in Helm's deployed Secret format.
+func testReleaseManifest(t *testing.T, name, manifest string) *corev1.Secret {
+	t.Helper()
 	var data bytes.Buffer
 	compressed := gzip.NewWriter(&data)
 	require.NoError(t, json.NewEncoder(compressed).Encode(map[string]any{
@@ -267,9 +436,13 @@ func cesObject(resource schema.GroupVersionResource, kind, name string, spec map
 // fakeCES configures list kinds for every queried CES resource, including those
 // with no objects in the fixture.
 func fakeCES(objects ...runtime.Object) *dynamicfake.FakeDynamicClient {
-	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+	listKinds := map[schema.GroupVersionResource]string{
 		doguV2Resource: "DoguList", doguV3Resource: "DoguList", componentResource: "ComponentList",
-	}, objects...)
+	}
+	for _, kind := range unsupportedKinds {
+		listKinds[kind.resource] = kind.kind + "List"
+	}
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
 }
 
 // claimKeys extracts the keys in inventory order for assertions.
