@@ -1,5 +1,5 @@
 // Package discoverycli provides the local command-line interface for testing PVC discovery.
-package discoverycli
+package discovery
 
 import (
 	"bytes"

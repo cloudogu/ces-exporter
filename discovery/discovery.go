@@ -10,8 +10,8 @@ import (
 )
 
 // Query errors wrap one of these values when it describes the failure.
-// They also include the affected resources where available. Kubernetes and
-// registry read failures retain their underlying error.
+// They also include the affected resources where available. Kubernetes read
+// failures retain their underlying error.
 var (
 	// ErrMissingClaim indicates that discovery found evidence for an expected
 	// PVC but the claim was absent.
@@ -29,10 +29,10 @@ var (
 // Each query returns a complete result, which may be empty, or a zero result
 // and an error. Non-blocking findings are included in successful results.
 type Discovery interface {
-	// Inventory follows the selected owners through their current workload and
-	// claim templates. It includes existing StatefulSet claims for inactive
-	// replicas and works when there are no running pods. Migration candidates
-	// used by known unsupported controllers are returned as findings.
+	// Inventory selects V2 PVCs by their legacy label and associates available
+	// workloads. It follows current workloads and claim templates for V3 and
+	// Components. It includes existing StatefulSet claims for inactive replicas
+	// and reports known unsupported controllers as findings.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
 	// ResolvePod returns the selected claims that the pod actually references
@@ -47,7 +47,7 @@ type Discovery interface {
 type Category string
 
 const (
-	// DoguV2 selects the local-registry path for legacy dogus.
+	// DoguV2 selects legacy-labeled PVCs that do not belong to a known V3 dogu.
 	DoguV2 Category = "doguv2"
 	// DoguV3 selects dogus with an explicit V3 declaration on their CRs.
 	DoguV3 Category = "doguv3"
@@ -68,7 +68,7 @@ const (
 
 // Owner identifies an eligible dogu or component in the queried namespace.
 // Name is the CR's metadata.name. For a V2 dogu without a matching CR,
-// it is the existing dogu label value for an independently identified dogu.
+// it is the existing dogu label value on the PVC.
 type Owner struct {
 	Type     OwnerType `json:"ownerType"`
 	Name     string    `json:"ownerName"`
@@ -92,7 +92,7 @@ type Inventory struct {
 	Findings []Finding `json:"findings,omitempty"`
 }
 
-// Claim connects a PVC to each workload that uses it.
+// Claim describes a PVC and any discovered workloads that use it.
 type Claim struct {
 	ClaimKey
 	Workloads []ClaimWorkload `json:"workloads"`

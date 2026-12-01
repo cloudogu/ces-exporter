@@ -6,11 +6,11 @@ In Kubernetes verweist ein Pod über einen PersistentVolumeClaim (PVC) auf seine
 
 ## Wie das Inventar entsteht
 
-Die Discovery folgt der Kette **Dogu oder Komponente → Workload → PVC**. Ein Workload wie ein Deployment oder StatefulSet beschreibt, welche Pods laufen sollen und welche PVCs sie verwenden. Die Discovery liest diese Beschreibung und prüft, welche Claims tatsächlich zum jeweiligen Dogu oder zur Komponente gehören. Dadurch findet sie vorhandene PVCs auch dann, wenn der Workload auf null Pods skaliert ist.
+Für V3-Dogus und Komponenten folgt die Discovery der Kette **Dogu oder Komponente → Workload → PVC**. Ein Workload wie ein Deployment oder StatefulSet beschreibt, welche Pods laufen sollen und welche PVCs sie verwenden. Die Discovery liest diese Beschreibung und findet vorhandene PVCs auch dann, wenn der Workload auf null Pods skaliert ist. Bei V2 startet die Suche direkt bei den PVCs.
 
 ### Dogu V2
 
-Die lokale Dogu-Registry zeigt, welche Dogus installiert sind. Für den V2-Pfad geht die Discovery von dort zum jeweiligen Workload und prüft das bisherige Label `dogu.name` auf dessen PVCs. So findet sie auch V2-Dogus ohne Dogu-CR. Eine Dogu-CR ist das Kubernetes-Objekt, mit dem der Dogu-Operator einen Dogu verwaltet. Weist dieses Objekt den Dogu als V3 aus, gilt der V3-Pfad.
+Wie der bisherige Importer sucht die Discovery nach PVCs mit dem Label `dogu.name`. Ein solcher V2-PVC erscheint auch ohne Workload im Inventar. Die Discovery ergänzt gefundene Workloads und Pods. Der Name der Dogu-CR hat Vorrang, falls eine passende CR vorhanden ist. Eine Dogu-CR ist das Kubernetes-Objekt, mit dem der Dogu-Operator einen Dogu verwaltet. Weist die CR den Dogu als V3 aus, gilt der V3-Pfad.
 
 ### Dogu V3
 
@@ -20,7 +20,7 @@ Ein eigenständiger PVC muss im installierten Helm-Release angelegt sein. Bei ei
 
 ### Komponenten
 
-Das Label `k8s.cloudogu.com/part-of-automatic-migration: "true"` am Component-Objekt gibt die Komponente für die Migration frei. Ein zugehöriger PVC kommt in das Inventar, wenn er außerdem das Label `k8s.cloudogu.com/backup-scope` trägt. Die Zuordnung läuft über den Workload und lässt sich über das Helm-Release oder die PVC-Vorlage eines StatefulSets belegen. So kann die Discovery zum Beispiel das LDAP-Volume von LOP-IdP auch dann zuordnen, wenn auf dem PVC selbst der Komponentenname fehlt.
+Das Label `k8s.cloudogu.com/stateful-component: "true"` am Component-Objekt gibt die Komponente für die Migration frei. Ein zugehöriger PVC kommt in das Inventar, wenn er außerdem das Label `k8s.cloudogu.com/backup-scope` trägt. Die Zuordnung läuft über den Workload und lässt sich über das Helm-Release oder die PVC-Vorlage eines StatefulSets belegen. So kann die Discovery zum Beispiel das LDAP-Volume von LOP-IdP auch dann zuordnen, wenn auf dem PVC selbst der Komponentenname fehlt.
 
 ## Wie Exporter, Webhook und Importer zusammenspielen
 

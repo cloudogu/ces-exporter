@@ -1,5 +1,5 @@
 // Command discovery inspects migration PVCs through a local Kubernetes context.
-package main
+package discovery
 
 import (
 	"context"
@@ -7,8 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-
-	"github.com/cloudogu/ces-exporter/internal/discoverycli"
 )
 
 // main runs one read-only discovery query and reports failures on stderr.

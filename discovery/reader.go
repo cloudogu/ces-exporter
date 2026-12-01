@@ -23,8 +23,8 @@ const (
 	doguNameLabel = "k8s.cloudogu.com/dogu.name"
 	// backupScopeLabel marks persistent component data for backup and migration.
 	backupScopeLabel = "k8s.cloudogu.com/backup-scope"
-	// migrationLabel opts a Component CR into automatic migration.
-	migrationLabel = "k8s.cloudogu.com/part-of-automatic-migration"
+	// statefulComponentLabel marks a Component CR as eligible for migration.
+	statefulComponentLabel = "k8s.cloudogu.com/stateful-component"
 )
 
 var (
@@ -40,7 +40,7 @@ var (
 type Kubernetes interface {
 	// AppsV1 supplies access to Deployments, ReplicaSets, and StatefulSets.
 	AppsV1() apps.AppsV1Interface
-	// CoreV1 supplies access to Pods, PVCs, registry ConfigMaps, and Helm Secrets.
+	// CoreV1 supplies access to Pods, PVCs, and Helm Secrets.
 	CoreV1() core.CoreV1Interface
 }
 
@@ -90,12 +90,12 @@ func (o ownerCandidate) matches(name string) bool {
 	return name != "" && slices.Contains(o.aliases, name)
 }
 
-// owners discovers eligible owners for the requested categories.
-func (r *reader) owners(ctx context.Context, namespace string, selected selection) ([]ownerCandidate, error) {
+// owners discovers eligible owners and records V2 claims for a namespace query.
+func (q *query) owners(selected selection, pod *corev1.Pod, work *workload) ([]ownerCandidate, error) {
 	var owners []ownerCandidate
 	if selected[DoguV2] || selected[DoguV3] {
-		// V2 also needs the Dogu CRs to exclude registry entries assigned to V3.
-		dogus, err := r.listDogus(ctx, namespace)
+		// V2 also needs the Dogu CRs to exclude PVCs assigned to V3.
+		dogus, err := q.reader.listDogus(q.ctx, q.namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -103,7 +103,7 @@ func (r *reader) owners(ctx context.Context, namespace string, selected selectio
 			owners = append(owners, v3Owners(dogus)...)
 		}
 		if selected[DoguV2] {
-			legacy, err := r.v2Owners(ctx, namespace, dogus)
+			legacy, err := q.v2Owners(dogus, pod, work)
 			if err != nil {
 				return nil, err
 			}
@@ -111,7 +111,7 @@ func (r *reader) owners(ctx context.Context, namespace string, selected selectio
 		}
 	}
 	if selected[Component] {
-		components, err := r.componentOwners(ctx, namespace)
+		components, err := q.reader.componentOwners(q.ctx, q.namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -156,8 +156,8 @@ func (r *reader) listDogus(ctx context.Context, namespace string) ([]doguResourc
 	return dogus, nil
 }
 
-// Inventory collects eligible owners and their workload-backed claims.
-// It adds observed pod references after validating claim ownership.
+// Inventory collects eligible owners and claims. V2 claims qualify by their
+// legacy label. Other claims qualify through their workload and provenance.
 func (r *reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -166,7 +166,8 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	if namespace == "" {
 		return Inventory{}, fmt.Errorf("discovery requires a namespace")
 	}
-	owners, err := r.owners(ctx, namespace, selected)
+	query := r.newQuery(ctx, namespace)
+	owners, err := query.owners(selected, nil, nil)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -187,7 +188,6 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	if err != nil {
 		return Inventory{}, err
 	}
-	query := r.newQuery(ctx, namespace)
 	for _, workload := range workloads {
 		if err := query.collect(workload, owners, nil); err != nil {
 			return Inventory{}, err
@@ -197,11 +197,15 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 		return Inventory{}, err
 	}
 	result.Findings = query.findings
-	// The workload templates define the inventory even if every pod is stopped.
-	if len(query.claims) > 0 {
+	// Pod references enrich the inventory after the claims have been selected.
+	for _, claim := range query.claims {
+		if len(claim.Workloads) == 0 {
+			continue
+		}
 		if err := r.attachPods(ctx, namespace, query.claims, workloads); err != nil {
 			return Inventory{}, err
 		}
+		break
 	}
 	for _, name := range slices.Sorted(maps.Keys(query.claims)) {
 		result.Claims = append(result.Claims, *query.claims[name])
@@ -230,11 +234,11 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	if work == nil {
 		return result, nil
 	}
-	owners, err := r.owners(ctx, pod.Namespace, selected)
+	query := r.newQuery(ctx, pod.Namespace)
+	owners, err := query.owners(selected, pod, work)
 	if err != nil {
 		return PodSelection{}, err
 	}
-	query := r.newQuery(ctx, pod.Namespace)
 	if err := query.collect(*work, owners, pod); err != nil {
 		return PodSelection{}, err
 	}

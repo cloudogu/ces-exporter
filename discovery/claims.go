@@ -64,6 +64,11 @@ func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod)
 		if claim == nil || referenced[claim.ClaimName] || (pod != nil && !podClaims[claim.ClaimName]) {
 			continue
 		}
+		// In the namespace query V2 work references enrich the claims already
+		// selected by the legacy PVC list.
+		if pod == nil && owner.Category == DoguV2 && q.claims[claim.ClaimName] == nil {
+			continue
+		}
 		referenced[claim.ClaimName] = true
 		if err := q.collectExplicitClaim(*owner, work, claim.ClaimName); err != nil {
 			return err
@@ -128,7 +133,7 @@ func (q *query) collectExplicitClaim(owner ownerCandidate, work workload, name s
 	if pvc == nil {
 		// In the absence of a component PVC, the manifest provides the
 		// evidence that the claim is expected to be in migration scope.
-		if !work.supported() || (owner.Category == Component && !declaredBackupScope) {
+		if owner.Category == DoguV2 || !work.supported() || (owner.Category == Component && !declaredBackupScope) {
 			return nil
 		}
 		return missingClaim(owner, work, name)
@@ -148,8 +153,7 @@ func missingClaim(owner ownerCandidate, work workload, name string) error {
 func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, template corev1.PersistentVolumeClaim, pod *corev1.Pod, podClaims map[string]bool) error {
 	prefix := template.Name + "-" + work.ref.Name + "-"
 	if pod != nil {
-		name := template.Name + "-" + pod.Name
-		ordinal, ok := claimOrdinal(name, prefix)
+		name, ordinal, ok := work.podTemplateClaim(template.Name, pod.Name)
 		if !ok || !podClaims[name] {
 			return nil
 		}
@@ -158,21 +162,23 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 		}
 		if pvc == nil {
-			if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
+			if _, marked := template.Labels[backupScopeLabel]; owner.Category == DoguV2 || (owner.Category == Component && !marked) {
 				return nil
 			}
 			return missingClaim(owner, work, name)
 		}
 		return q.addClaim(owner, work, pvc, &ordinal)
 	}
-	if err := q.listPVCs(); err != nil {
-		return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
+	if owner.Category != DoguV2 {
+		if err := q.listPVCs(); err != nil {
+			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
+		}
 	}
 	// Include retained PVCs outside the desired range. Only the desired
 	// ordinals are checked for missing claims.
 	replicasFound := int64(0)
 	for name, pvc := range q.pvcs {
-		if pvc == nil {
+		if pvc == nil || (owner.Category == DoguV2 && q.claims[name] == nil) {
 			continue
 		}
 		ordinal, ok := claimOrdinal(name, prefix)
@@ -186,9 +192,9 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 			return err
 		}
 	}
-	// For an absent component PVC, the template is the only evidence that the
-	// PVC would have been marked for migration.
-	if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
+	// V2 selects existing labelled claims. An absent component PVC is in scope
+	// only if its template declares the migration marker.
+	if _, marked := template.Labels[backupScopeLabel]; owner.Category == DoguV2 || (owner.Category == Component && !marked) {
 		return nil
 	}
 	if replicasFound == int64(work.replicas) {
@@ -201,6 +207,14 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 		}
 	}
 	return nil
+}
+
+// podTemplateClaim returns the claim name and ordinal when the pod's name
+// identifies a replica of the StatefulSet that owns the template.
+func (w workload) podTemplateClaim(templateName, podName string) (string, int32, bool) {
+	name := templateName + "-" + podName
+	ordinal, ok := claimOrdinal(name, templateName+"-"+w.ref.Name+"-")
+	return name, ordinal, ok
 }
 
 // claimOrdinal parses a canonical, nonnegative ordinal following a claim prefix.
@@ -297,13 +311,9 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 		}
 	}
 	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
-	// Track ownership even for findings. An unsupported controller can still
-	// supply evidence that contradicts a claim's canonical owner.
-	if previous, found := q.claimOwners[pvc.Name]; found && previous != key {
-		return fmt.Errorf("%w: PVC %q is claimed by %s %q and %s %q",
-			ErrConflictingOwnership, pvc.Name, previous.OwnerType, previous.OwnerName, key.OwnerType, key.OwnerName)
+	if err := q.recordClaimOwner(key); err != nil {
+		return err
 	}
-	q.claimOwners[pvc.Name] = key
 	if !work.supported() {
 		q.findings = append(q.findings, Finding{
 			Resources: []ResourceRef{work.ref, {Kind: "PersistentVolumeClaim", Name: pvc.Name}},
@@ -322,13 +332,9 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 			}
 		}
 	}
-	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == corev1.PersistentVolumeBlock {
-		return fmt.Errorf("%w: PVC %q for %s %q on %s %q", ErrUnsupportedBlockPVC, pvc.Name, owner.Category, owner.Name, work.ref.Kind, work.ref.Name)
-	}
-	claim := q.claims[pvc.Name]
-	if claim == nil {
-		claim = &Claim{ClaimKey: key}
-		q.claims[pvc.Name] = claim
+	claim, err := q.inventoryClaim(key, pvc)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", work.ref.Kind, work.ref.Name, err)
 	}
 	for i := range claim.Workloads {
 		if claim.Workloads[i].Workload == work.ref {
@@ -340,4 +346,29 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 	}
 	claim.Workloads = append(claim.Workloads, ClaimWorkload{Workload: work.ref, DesiredReplicas: work.replicas, Ordinal: ordinal})
 	return nil
+}
+
+// recordClaimOwner tracks ownership even for findings, since an unsupported
+// controller can supply evidence that contradicts a claim's canonical owner.
+func (q *query) recordClaimOwner(key ClaimKey) error {
+	if previous, found := q.claimOwners[key.PVCName]; found && previous != key {
+		return fmt.Errorf("%w: PVC %q is claimed by %s %q and %s %q",
+			ErrConflictingOwnership, key.PVCName, previous.OwnerType, previous.OwnerName, key.OwnerType, key.OwnerName)
+	}
+	q.claimOwners[key.PVCName] = key
+	return nil
+}
+
+// inventoryClaim returns the entry for a validated file-backed PVC, creating
+// it with an empty workload list when the claim is first discovered.
+func (q *query) inventoryClaim(key ClaimKey, pvc *corev1.PersistentVolumeClaim) (*Claim, error) {
+	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == corev1.PersistentVolumeBlock {
+		return nil, fmt.Errorf("%w: PVC %q for %s %q", ErrUnsupportedBlockPVC, pvc.Name, key.OwnerType, key.OwnerName)
+	}
+	claim := q.claims[key.PVCName]
+	if claim == nil {
+		claim = &Claim{ClaimKey: key, Workloads: []ClaimWorkload{}}
+		q.claims[key.PVCName] = claim
+	}
+	return claim, nil
 }

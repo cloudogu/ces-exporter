@@ -10,16 +10,16 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// componentOwners selects opted-in Components deployed to the queried namespace
+// componentOwners selects Components marked stateful in the queried namespace
 // and records their CR names and Helm release names.
 func (r *reader) componentOwners(ctx context.Context, namespace string) ([]ownerCandidate, error) {
-	list, err := r.ces.Resource(componentResource).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: migrationLabel + "=true"})
+	list, err := r.ces.Resource(componentResource).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: statefulComponentLabel + "=true"})
 	if err != nil {
 		return nil, fmt.Errorf("list migration Components in namespace %q: %w", namespace, err)
 	}
 	var owners []ownerCandidate
 	for _, component := range list.Items {
-		if component.GetLabels()[migrationLabel] != "true" {
+		if component.GetLabels()[statefulComponentLabel] != "true" {
 			continue
 		}
 		deployNamespace, _, err := unstructured.NestedString(component.Object, "spec", "deployNamespace")

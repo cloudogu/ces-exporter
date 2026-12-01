@@ -37,7 +37,7 @@ func TestInventoryByCategory(t *testing.T) {
 		category Category
 		keys     []ClaimKey
 	}{
-		{DoguV2, []ClaimKey{{OwnerDogu, "legacy", "legacy"}}},
+		{DoguV2, []ClaimKey{{OwnerDogu, "legacy", "legacy"}, {OwnerDogu, "legacy", "orphan-legacy"}}},
 		{DoguV3, []ClaimKey{{OwnerDogu, "nexus-cr", "nexus-data"}}},
 		{Component, []ClaimKey{{OwnerComponent, "lop-idp-cr", "data-lop-idp-ldap-0"}, {OwnerComponent, "lop-idp-cr", "lop-idp-usermgt"}}},
 	}
@@ -60,6 +60,36 @@ func TestInventoryByCategory(t *testing.T) {
 	require.Equal(t, ptr.To(int32(0)), all.Claims[0].Workloads[0].Ordinal)
 	require.Len(t, all.Claims[3].Workloads, 2)
 	require.Equal(t, []string{"nexus-old-xyz"}, all.Claims[3].Workloads[0].PodNames)
+	require.Len(t, all.Claims[1].Workloads, 1)
+	require.Empty(t, all.Claims[4].Workloads)
+}
+
+// TestResolveV2PodWithoutRegistryOrCR checks that a current workload can
+// resolve an existing legacy-labeled PVC without an installed registry entry.
+func TestResolveV2PodWithoutRegistryOrCR(t *testing.T) {
+	discovery, kube := testDiscovery(t)
+	rs := &appsv1.ReplicaSet{ObjectMeta: meta("legacy-rs")}
+	rs.OwnerReferences = []metav1.OwnerReference{controllerRef(deploymentKind, "legacy")}
+	_, err := kube.AppsV1().ReplicaSets(testNamespace).Create(t.Context(), rs, metav1.CreateOptions{})
+	require.NoError(t, err)
+	kube.PrependReactor("get", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "orphan-legacy" {
+			return true, nil, errors.New("obsolete claim must not be read")
+		}
+		return false, nil, nil
+	})
+	pod := &corev1.Pod{
+		ObjectMeta: meta("legacy-pod"),
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{
+			volume("data", "legacy"),
+			volume("obsolete", "orphan-legacy"),
+		}},
+	}
+	pod.OwnerReferences = []metav1.OwnerReference{controllerRef(replicaSetKind, rs.Name)}
+
+	result, err := discovery.ResolvePod(t.Context(), pod, DoguV2)
+	require.NoError(t, err)
+	require.Equal(t, []PodVolume{{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, VolumeName: "data"}}, result.Volumes)
 }
 
 // TestResolveUnstoredPodUsesCurrentWorkloadClaims checks volume selection for
@@ -130,7 +160,6 @@ func TestInventoryChecksScopeBeforeReportingMissingComponentClaim(t *testing.T) 
 // endpoint is unavailable and verifies that the CR supplies the owner name.
 func TestLegacyDoguAPIIsUsedOnOlderClusters(t *testing.T) {
 	kube := kubefake.NewSimpleClientset(
-		registryConfigMap("legacy"),
 		testDeployment("legacy", map[string]string{doguv2.DoguLabelName: "legacy"}, "", "legacy"),
 		claim("legacy", map[string]string{doguv2.DoguLabelName: "legacy"}),
 	)
@@ -260,7 +289,7 @@ func unsupportedDiscovery(t *testing.T) Discovery {
 	obj.SetGroupVersionKind(kind.resource.GroupVersion().WithKind(kind.kind))
 
 	component := cesObject(componentResource, "Component", "collector-cr", map[string]any{"name": "collector"})
-	component.SetLabels(map[string]string{migrationLabel: "true"})
+	component.SetLabels(map[string]string{statefulComponentLabel: "true"})
 	kube := kubefake.NewSimpleClientset(
 		claim("collector-data", map[string]string{backupScopeLabel: "collector"}),
 		claim("scratch", nil),
@@ -295,8 +324,7 @@ func testDiscovery(t *testing.T) (Discovery, *kubefake.Clientset) {
 	// Include mounts to external and unmarked PVCs, plus unreferenced PVCs
 	// with ownership evidence, to check both halves of the selection rule.
 	kube := kubefake.NewSimpleClientset(
-		registryConfigMap("legacy"), registryConfigMap("nexus"),
-		testDeployment("legacy", map[string]string{doguv2.DoguLabelName: "legacy"}, "", "legacy"),
+		testDeployment("legacy", map[string]string{doguv2.DoguLabelName: "legacy"}, "", "legacy", "missing-external"),
 		testDeployment("nexus", nexusLabels, "nexus", "nexus-data", "external"),
 		testDeployment("nexus-worker", nexusLabels, "nexus", "nexus-data"),
 		testDeployment("lop-idp-usermgt", nil, "lop-idp", "lop-idp-usermgt", "unmarked"),
@@ -304,7 +332,7 @@ func testDiscovery(t *testing.T) (Discovery, *kubefake.Clientset) {
 		ldap, rs, pod,
 		claim("legacy", map[string]string{doguv2.DoguLabelName: "legacy"}),
 		claim("orphan-legacy", map[string]string{doguv2.DoguLabelName: "legacy"}),
-		claim("nexus-data", nil), claim("external", nil), claim("nexus-orphan", nil),
+		claim("nexus-data", nexusLabels), claim("external", nil), claim("nexus-orphan", nil),
 		claim("lop-idp-usermgt", map[string]string{backupScopeLabel: "usermgt"}),
 		claim("data-lop-idp-ldap-0", map[string]string{backupScopeLabel: "ldap"}),
 		claim("unmarked", nil), claim("unselected", map[string]string{backupScopeLabel: "unselected"}),
@@ -336,8 +364,9 @@ metadata:
 	)
 	nexus := cesObject(doguV3Resource, "Dogu", "nexus-cr", map[string]any{"name": "official/nexus", "doguApiVersion": "v3"})
 	lopIDP := cesObject(componentResource, "Component", "lop-idp-cr", map[string]any{"name": "lop-idp"})
-	lopIDP.SetLabels(map[string]string{migrationLabel: "true"})
-	unselected := cesObject(componentResource, "Component", "unselected", nil)
+	lopIDP.SetLabels(map[string]string{statefulComponentLabel: "true"})
+	unselected := cesObject(componentResource, "Component", "unselected", map[string]any{"name": "unselected"})
+	unselected.SetLabels(map[string]string{"k8s.cloudogu.com/part-of-automatic-migration": "true"})
 	return New(kube, fakeCES(nexus, lopIDP, unselected)), kube
 }
 
@@ -377,13 +406,6 @@ func testDeployment(name string, labels map[string]string, release string, claim
 		deploy.Spec.Template.Spec.Volumes = append(deploy.Spec.Template.Spec.Volumes, volume(claim, claim))
 	}
 	return deploy
-}
-
-// registryConfigMap creates the registry entry for an installed dogu.
-func registryConfigMap(name string) *corev1.ConfigMap {
-	cm := &corev1.ConfigMap{ObjectMeta: meta("dogu-spec-" + name), Data: map[string]string{"current": "1.0.0-1"}}
-	cm.Labels = map[string]string{"app": "ces", doguv2.DoguLabelName: name, "k8s.cloudogu.com/type": "local-dogu-registry"}
-	return cm
 }
 
 // setRelease assigns Helm ownership annotations for a fixture object.
