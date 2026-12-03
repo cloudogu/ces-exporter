@@ -39,7 +39,9 @@ func (r *reader) newQuery(ctx context.Context, namespace string) *query {
 }
 
 // collect resolves a workload's owner before following its claim references.
-// When pod is set, collection is limited to the claims that pod uses.
+// For V2 it checks the data PVC named by the owner CR. When pod is set,
+// collection is limited to claims that pod uses. Read and validation failures
+// are returned to the caller.
 func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod) error {
 	if len(work.claimTemplates) == 0 && !hasClaimVolumes(work.template.Spec.Volumes) {
 		return nil
@@ -64,15 +66,18 @@ func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod)
 		if claim == nil || referenced[claim.ClaimName] || (pod != nil && !podClaims[claim.ClaimName]) {
 			continue
 		}
-		// In the namespace query V2 work references enrich the claims already
-		// selected by the legacy PVC list.
-		if pod == nil && owner.Category == DoguV2 && q.claims[claim.ClaimName] == nil {
+		// The Dogu CR identifies the V2 data PVC even if its workload
+		// mounts additional claims.
+		if owner.Category == DoguV2 && claim.ClaimName != owner.Name {
 			continue
 		}
 		referenced[claim.ClaimName] = true
 		if err := q.collectExplicitClaim(*owner, work, claim.ClaimName); err != nil {
 			return err
 		}
+	}
+	if owner.Category == DoguV2 {
+		return nil
 	}
 	for _, template := range work.claimTemplates {
 		if err := q.collectTemplateClaims(*owner, work, template, pod, podClaims); err != nil {
@@ -112,9 +117,10 @@ func (q *query) workloadOwner(work workload, owners []ownerCandidate) (*ownerCan
 	return owner, nil
 }
 
-// collectExplicitClaim validates an explicit workload PVC reference and adds
-// it only when the ownership rules for its category are satisfied. Findings
-// for unsupported workloads require an existing PVC.
+// collectExplicitClaim validates a workload PVC reference against its owner's
+// category rules. A V2 caller must supply the PVC named by the Dogu CR.
+// Missing expected claims, read errors, and validation failures are returned.
+// Findings for unsupported workloads require an existing PVC.
 func (q *query) collectExplicitClaim(owner ownerCandidate, work workload, name string) error {
 	var declaredBackupScope bool
 	if owner.Category != DoguV2 {
@@ -133,7 +139,7 @@ func (q *query) collectExplicitClaim(owner ownerCandidate, work workload, name s
 	if pvc == nil {
 		// In the absence of a component PVC, the manifest provides the
 		// evidence that the claim is expected to be in migration scope.
-		if owner.Category == DoguV2 || !work.supported() || (owner.Category == Component && !declaredBackupScope) {
+		if !work.supported() || (owner.Category == Component && !declaredBackupScope) {
 			return nil
 		}
 		return missingClaim(owner, work, name)
@@ -147,9 +153,10 @@ func missingClaim(owner ownerCandidate, work workload, name string) error {
 		ErrMissingClaim, work.ref.Kind, work.ref.Name, name, owner.Category, owner.Name)
 }
 
-// collectTemplateClaims resolves a StatefulSet claim template to existing
-// ordinal-specific PVCs and checks the expected replica range. A pod query
-// checks only the ordinal and claim referenced by that pod.
+// collectTemplateClaims resolves a V3 or Component StatefulSet claim template
+// to existing ordinal-specific PVCs and checks the expected replica range.
+// A pod query checks only the ordinal and claim referenced by that pod.
+// Missing expected claims, read errors, and validation failures are returned.
 func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, template corev1.PersistentVolumeClaim, pod *corev1.Pod, podClaims map[string]bool) error {
 	prefix := template.Name + "-" + work.ref.Name + "-"
 	if pod != nil {
@@ -162,23 +169,21 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 		}
 		if pvc == nil {
-			if _, marked := template.Labels[backupScopeLabel]; owner.Category == DoguV2 || (owner.Category == Component && !marked) {
+			if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
 				return nil
 			}
 			return missingClaim(owner, work, name)
 		}
 		return q.addClaim(owner, work, pvc, &ordinal)
 	}
-	if owner.Category != DoguV2 {
-		if err := q.listPVCs(); err != nil {
-			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
-		}
+	if err := q.listPVCs(); err != nil {
+		return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 	}
 	// Include retained PVCs outside the desired range. Only the desired
 	// ordinals are checked for missing claims.
 	replicasFound := int64(0)
 	for name, pvc := range q.pvcs {
-		if pvc == nil || (owner.Category == DoguV2 && q.claims[name] == nil) {
+		if pvc == nil {
 			continue
 		}
 		ordinal, ok := claimOrdinal(name, prefix)
@@ -192,9 +197,9 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 			return err
 		}
 	}
-	// V2 selects existing labelled claims. An absent component PVC is in scope
-	// only if its template declares the migration marker.
-	if _, marked := template.Labels[backupScopeLabel]; owner.Category == DoguV2 || (owner.Category == Component && !marked) {
+	// An absent component PVC is in scope only if its template declares
+	// the migration marker.
+	if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
 		return nil
 	}
 	if replicasFound == int64(work.replicas) {
@@ -281,16 +286,15 @@ func (o ownerCandidate) validateClaimLabels(pvc *corev1.PersistentVolumeClaim) e
 }
 
 // addClaim applies category-specific selection and validates the selected PVC.
-// It records supported workload references and reports unsupported ones.
+// A V2 caller must have matched the PVC name to the Dogu CR. It records
+// supported workload references, reports unsupported ones, and returns
+// ownership or block-mode errors.
 func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.PersistentVolumeClaim, ordinal *int32) error {
 	var selected bool
 	var err error
 	switch owner.Category {
 	case DoguV2:
-		selected = owner.selectV2Claim(pvc)
-		if selected {
-			err = owner.validateClaimLabels(pvc)
-		}
+		selected, err = true, owner.validateClaimLabels(pvc)
 	case DoguV3:
 		selected, err = owner.selectV3Claim(pvc)
 	case Component:

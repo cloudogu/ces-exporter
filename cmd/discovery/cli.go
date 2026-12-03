@@ -16,21 +16,23 @@ import (
 	"k8s.io/client-go/kubernetes"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/yaml"
 )
 
-// options holds the Kubernetes target and the scope of one read-only query.
+// options holds the Kubernetes target, scope, and output format of one read-only query.
 type options struct {
-	kubeconfig string
-	context    string
-	namespace  string
-	podName    string
-	output     string
-	categories []discovery.Category
+	kubeconfig  string
+	context     string
+	namespace   string
+	podName     string
+	output      string
+	prettyPrint bool
+	categories  []discovery.Category
 }
 
 // Run executes one query through the public discovery library. It writes the
-// claim or pod-volume array to stdout and any findings to stderr. A query
-// failure returns an error before writing inventory output.
+// claim or pod-volume list to stdout as JSON or YAML and any findings to
+// stderr. A query failure returns an error before writing inventory output.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	opts, err := parseOptions(args, stdout)
 	if errors.Is(err, flag.ErrHelp) {
@@ -53,14 +55,14 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("resolve pod %q in namespace %q: %w", pod.Name, namespace, err)
 		}
-		return writeResult(stdout, stderr, result.Volumes, result.Findings)
+		return writeResult(stdout, stderr, result.Volumes, result.Findings, opts.prettyPrint)
 	}
 
 	result, err := client.Inventory(ctx, namespace, opts.categories...)
 	if err != nil {
 		return fmt.Errorf("inventory namespace %q: %w", namespace, err)
 	}
-	return writeResult(stdout, stderr, result.Claims, result.Findings)
+	return writeResult(stdout, stderr, result.Claims, result.Findings, opts.prettyPrint)
 }
 
 // parseOptions validates flags and prints help without loading cluster configuration.
@@ -81,6 +83,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 		return nil
 	})
 	flags.StringVar(&opts.output, "output", "json", "Output format (json)")
+	flags.BoolVar(&opts.prettyPrint, "prettyprint", false, "Print the result as a readable YAML list")
 	flags.Func("category", "doguv2, doguv3, or component (repeat to combine, default selects all)", func(value string) error {
 		category := discovery.Category(value)
 		switch category {
@@ -94,7 +97,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(help, "Usage: discovery [options]")
-			fmt.Fprintln(help, "Print a JSON array of migration PVCs or the selected volumes of a Pod.")
+			fmt.Fprintln(help, "Print migration PVCs or the selected volumes of a Pod.")
 			fmt.Fprintln(help, "Findings are written to stderr. This command only reads Kubernetes resources.")
 			flags.SetOutput(help)
 			flags.PrintDefaults()
@@ -142,8 +145,9 @@ func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Inter
 	return discovery.New(kube, dogus, components), kube.CoreV1(), namespace, nil
 }
 
-// writeResult emits findings and encodes a successful result as a JSON array.
-func writeResult[T any](stdout, stderr io.Writer, items []T, findings []discovery.Finding) error {
+// writeResult emits findings to stderr and writes a JSON array or a readable
+// YAML list to stdout. It returns the first encoding or write error.
+func writeResult[T any](stdout, stderr io.Writer, items []T, findings []discovery.Finding, prettyPrint bool) error {
 	for _, finding := range findings {
 		if _, err := fmt.Fprintf(stderr, "finding: %s\n", finding.Message); err != nil {
 			return fmt.Errorf("write discovery finding: %w", err)
@@ -151,6 +155,16 @@ func writeResult[T any](stdout, stderr io.Writer, items []T, findings []discover
 	}
 	if items == nil {
 		items = []T{}
+	}
+	if prettyPrint {
+		data, err := yaml.Marshal(items)
+		if err != nil {
+			return fmt.Errorf("format discovery result: %w", err)
+		}
+		if _, err := stdout.Write(data); err != nil {
+			return fmt.Errorf("write discovery result: %w", err)
+		}
+		return nil
 	}
 	if err := json.NewEncoder(stdout).Encode(items); err != nil {
 		return fmt.Errorf("write discovery result: %w", err)

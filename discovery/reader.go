@@ -79,11 +79,11 @@ func (o ownerCandidate) matches(name string) bool {
 	return name != "" && slices.Contains(o.aliases, name)
 }
 
-// owners discovers eligible owners and records V2 claims for a namespace query.
-func (q *query) owners(selected selection, pod *corev1.Pod, work *workload) ([]ownerCandidate, error) {
+// owners reads the Dogu and Component CRs for the requested categories and
+// returns their eligible owners or a Kubernetes read error.
+func (q *query) owners(selected selection) ([]ownerCandidate, error) {
 	var owners []ownerCandidate
 	if selected[DoguV2] || selected[DoguV3] {
-		// V2 also needs the Dogu CRs to exclude PVCs assigned to V3.
 		dogus, err := q.reader.listDogus(q.ctx, q.namespace)
 		if err != nil {
 			return nil, err
@@ -92,11 +92,7 @@ func (q *query) owners(selected selection, pod *corev1.Pod, work *workload) ([]o
 			owners = append(owners, q.ownersV3(dogus)...)
 		}
 		if selected[DoguV2] {
-			legacy, err := q.ownersV2(dogus, pod, work)
-			if err != nil {
-				return nil, err
-			}
-			owners = append(owners, legacy...)
+			owners = append(owners, q.ownersV2(dogus)...)
 		}
 	}
 	if selected[Component] {
@@ -157,8 +153,9 @@ func shortDoguName(name string) string {
 	return name
 }
 
-// Inventory collects eligible owners and claims. V2 claims qualify by their
-// legacy label. Other claims qualify through their workload and provenance.
+// Inventory collects eligible owners and claims. It looks up each V2 Dogu's
+// data PVC by the CR name. Other claims qualify through their workload and
+// provenance. Read or validation errors discard the inventory.
 func (r *reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -168,13 +165,18 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 		return Inventory{}, fmt.Errorf("discovery requires a namespace")
 	}
 	query := r.newQuery(ctx, namespace)
-	owners, err := query.owners(selected, nil, nil)
+	owners, err := query.owners(selected)
 	if err != nil {
 		return Inventory{}, err
 	}
 	result := Inventory{Owners: make([]Owner, 0, len(owners)), Claims: []Claim{}}
 	for _, owner := range owners {
 		result.Owners = append(result.Owners, owner.Owner)
+		if owner.Category == DoguV2 {
+			if err := query.collectV2DataPVC(owner); err != nil {
+				return Inventory{}, err
+			}
+		}
 	}
 	slices.SortFunc(result.Owners, func(a, b Owner) int {
 		if cmp := strings.Compare(string(a.Category), string(b.Category)); cmp != 0 {
@@ -215,7 +217,8 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 }
 
 // ResolvePod resolves the controller of the supplied pod and reports the pod's
-// volume names for claims that qualify under the current workload.
+// volume names for claims that qualify under the current workload. For V2 it
+// matches the data PVC named by the Dogu CR. Errors discard the selection.
 func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -236,7 +239,7 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 		return result, nil
 	}
 	query := r.newQuery(ctx, pod.Namespace)
-	owners, err := query.owners(selected, pod, work)
+	owners, err := query.owners(selected)
 	if err != nil {
 		return PodSelection{}, err
 	}

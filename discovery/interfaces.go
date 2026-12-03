@@ -29,16 +29,17 @@ var (
 // Each query returns a complete result, which may be empty, or a zero result
 // and an error. Non-blocking findings are included in successful results.
 type Discovery interface {
-	// Inventory selects Dogu-V2 PVCs by their legacy label and associates available workloads.
+	// Inventory selects V2 data PVCs by Dogu CR name and associates available workloads.
 	// It follows current workloads and claim templates for V3 and Components.
 	// It includes existing StatefulSet claims for inactive replicas
 	// and reports known unsupported controllers as findings.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
 	// ResolvePod returns the selected claims that the pod actually references
-	// and that belong to its current workload. The pod must have a namespace
-	// and may come from an admission request before it has been stored. A
-	// migration candidate on an unsupported controller returns ErrUnsupportedWorkload.
+	// and that belong to its current workload. For V2 it selects the data
+	// PVC named by the Dogu CR. The pod must have a namespace and may come
+	// from an admission request before it has been stored. A migration
+	// candidate on an unsupported controller returns ErrUnsupportedWorkload.
 	ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error)
 }
 
@@ -47,7 +48,7 @@ type Discovery interface {
 type Category string
 
 const (
-	// DoguV2 selects legacy-labeled PVCs that do not belong to a known V3 dogu.
+	// DoguV2 selects the data PVC named by each V2 Dogu CR.
 	DoguV2 Category = "doguv2"
 	// DoguV3 selects dogus with an explicit V3 declaration on their CRs.
 	DoguV3 Category = "doguv3"
@@ -67,8 +68,7 @@ const (
 )
 
 // Owner identifies an eligible dogu or component in the queried namespace.
-// Name is the CR's metadata.name. For a V2 dogu without a matching CR,
-// it is the existing dogu label value on the PVC.
+// Name is the CR's metadata.name.
 type Owner struct {
 	Type     OwnerType `json:"ownerType"`
 	Name     string    `json:"ownerName"`
