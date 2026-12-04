@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -9,6 +10,20 @@ import (
 	"github.com/cloudogu/ces-exporter/discovery"
 	"github.com/stretchr/testify/require"
 )
+
+// TestRunHelp verifies that help works without cluster configuration and that
+// a failure to write it reaches the caller.
+func TestRunHelp(t *testing.T) {
+	var out bytes.Buffer
+	require.NoError(t, Run(t.Context(), []string{"--help"}, &out))
+	require.Contains(t, out.String(), "Usage: discovery [options]")
+	require.Contains(t, out.String(), "-format")
+
+	reader, writer := io.Pipe()
+	writeErr := errors.New("help output failed")
+	require.NoError(t, reader.CloseWithError(writeErr))
+	require.ErrorIs(t, Run(t.Context(), []string{"--help"}, writer), writeErr)
+}
 
 // TestParseOptionsFormat verifies the JSON default, supported formats, and
 // rejection of unknown formats and the removed prettyprint flag.

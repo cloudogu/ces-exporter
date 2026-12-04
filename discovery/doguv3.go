@@ -7,7 +7,7 @@ import (
 
 // v3Owners selects Dogu CRs that explicitly declare V3 and records their names
 // for matching workload labels.
-func (_ *query) ownersV3(dogus []doguResource) []ownerCandidate {
+func (*query) ownersV3(dogus []doguResource) []ownerCandidate {
 	var owners []ownerCandidate
 	for _, dogu := range dogus {
 		if dogu.version == doguv3api.DoguApiVersionV3 {

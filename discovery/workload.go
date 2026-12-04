@@ -109,7 +109,7 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 			work := statefulSet(set)
 			return &work, nil
 		}
-		return nil, fmt.Errorf("StatefulSet %q UID does not match the controller of Pod %q", ref.Name, pod.Name)
+		return nil, fmt.Errorf("verify StatefulSet %q UID for Pod %q: got %q, expected %q", ref.Name, pod.Name, set.UID, ref.UID)
 	case appController(ref, replicaSetKind):
 		apps := r.kube.AppsV1()
 		replicaSet, err := apps.ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
@@ -117,7 +117,7 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 			return nil, fmt.Errorf("resolve ReplicaSet %q for Pod %q: %w", ref.Name, pod.Name, err)
 		}
 		if replicaSet.UID != ref.UID {
-			return nil, fmt.Errorf("ReplicaSet %q UID does not match the controller of Pod %q", ref.Name, pod.Name)
+			return nil, fmt.Errorf("verify ReplicaSet %q UID for Pod %q: got %q, expected %q", ref.Name, pod.Name, replicaSet.UID, ref.UID)
 		}
 		parent := metav1.GetControllerOf(replicaSet)
 		if !appController(parent, deploymentKind) {
@@ -131,14 +131,22 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 			work := deployment(deploy)
 			return &work, nil
 		}
-		return nil, fmt.Errorf("Deployment %q UID does not match the controller of ReplicaSet %q", parent.Name, replicaSet.Name)
+		return nil, fmt.Errorf("verify Deployment %q UID for ReplicaSet %q: got %q, expected %q", parent.Name, replicaSet.Name, deploy.UID, parent.UID)
 	default:
 		return nil, nil
 	}
 }
 
+// workloadController identifies a Pod's Deployment or StatefulSet by resource
+// reference and UID. The zero value means no supported controller was found.
+type workloadController struct {
+	ref ResourceRef
+	uid types.UID
+}
+
 // attachPods links observed pods to selected claims through their verified
-// workload controllers. It adds references to the claims in place.
+// workload controllers. It adds and sorts pod names in place and returns
+// required API read failures. The caller must discard partial changes on error.
 func (r *reader) attachPods(ctx context.Context, namespace string, claims map[string]*Claim, workloads []workload) error {
 	pods, err := r.kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -148,12 +156,7 @@ func (r *reader) attachPods(ctx context.Context, namespace string, claims map[st
 	for _, workload := range workloads {
 		workloadUIDs[workload.ref] = workload.meta.UID
 	}
-	// controller records the resolved workload identity for a pod.
-	type controller struct {
-		ref ResourceRef
-		uid types.UID
-	}
-	replicaSets := map[types.UID]controller{}
+	replicaSets := map[types.UID]workloadController{}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		parent := metav1.GetControllerOf(pod)
@@ -162,27 +165,19 @@ func (r *reader) attachPods(ctx context.Context, namespace string, claims map[st
 		}) {
 			continue
 		}
-		var work controller
+		var work workloadController
 		switch {
 		case appController(parent, statefulSetKind):
-			work = controller{ref: ResourceRef{Kind: statefulSetKind, Name: parent.Name}, uid: parent.UID}
+			work = workloadController{ref: ResourceRef{Kind: statefulSetKind, Name: parent.Name}, uid: parent.UID}
 		case appController(parent, replicaSetKind):
 			// Several pods may share a ReplicaSet. Reuse its resolved parent
 			// while checking Deployment identity against the inventory snapshot.
 			var cached bool
 			work, cached = replicaSets[parent.UID]
 			if !cached {
-				rs, err := r.kube.AppsV1().ReplicaSets(namespace).Get(ctx, parent.Name, metav1.GetOptions{})
-				// A ReplicaSet may disappear during a rollout between reads.
-				// Omit the stale pod reference in that case.
-				if err != nil && !apierrors.IsNotFound(err) {
-					return fmt.Errorf("read ReplicaSet %q for Pod %q: %w", parent.Name, pod.Name, err)
-				}
-				if err == nil && rs.UID == parent.UID {
-					ref := metav1.GetControllerOf(rs)
-					if appController(ref, deploymentKind) {
-						work = controller{ref: ResourceRef{Kind: deploymentKind, Name: ref.Name}, uid: ref.UID}
-					}
+				work, err = r.replicaSetDeployment(ctx, namespace, pod.Name, parent)
+				if err != nil {
+					return err
 				}
 				replicaSets[parent.UID] = work
 			}
@@ -210,4 +205,24 @@ func (r *reader) attachPods(ctx context.Context, namespace string, claims map[st
 		}
 	}
 	return nil
+}
+
+// replicaSetDeployment reads the ReplicaSet identified by ref and returns its
+// Deployment reference and UID for comparison with the inventory. Missing,
+// replaced, and standalone ReplicaSets yield a zero controller. Other read
+// failures are returned with the ReplicaSet and Pod names.
+func (r *reader) replicaSetDeployment(ctx context.Context, namespace, podName string, ref *metav1.OwnerReference) (workloadController, error) {
+	rs, err := r.kube.AppsV1().ReplicaSets(namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	// A rollout can remove a ReplicaSet after the Pod list was read.
+	if apierrors.IsNotFound(err) {
+		return workloadController{}, nil
+	}
+	if err != nil {
+		return workloadController{}, fmt.Errorf("read ReplicaSet %q for Pod %q: %w", ref.Name, podName, err)
+	}
+	parent := metav1.GetControllerOf(rs)
+	if rs.UID != ref.UID || !appController(parent, deploymentKind) {
+		return workloadController{}, nil
+	}
+	return workloadController{ref: ResourceRef{Kind: deploymentKind, Name: parent.Name}, uid: parent.UID}, nil
 }

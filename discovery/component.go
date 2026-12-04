@@ -38,8 +38,9 @@ func (q *query) ownersComponent(ctx context.Context, namespace string) ([]ownerC
 }
 
 // ownsComponentWorkload matches the component label or proves ownership from
-// the deployed Helm manifest. Contradictory release and label evidence fails.
-func (q *query) ownsComponentWorkload(o ownerCandidate, w workload) (bool, error) {
+// the deployed Helm manifest, which it reads with ctx. It returns errors for
+// failed reads or contradictory release and label evidence.
+func (q *query) ownsComponentWorkload(ctx context.Context, o ownerCandidate, w workload) (bool, error) {
 	label := w.meta.Labels[componentv1.ComponentNameLabelKey]
 	if o.matches(label) {
 		return true, nil
@@ -50,7 +51,7 @@ func (q *query) ownsComponentWorkload(o ownerCandidate, w workload) (bool, error
 	if release != o.releaseName || w.meta.Annotations[helmReleaseNamespace] != q.namespace {
 		return false, nil
 	}
-	manifest, err := q.release(release)
+	manifest, err := q.release(ctx, release)
 	if err != nil {
 		return false, err
 	}

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/cloudogu/ces-exporter/discovery"
 	componentclient "github.com/cloudogu/k8s-component-lib/client"
@@ -64,8 +65,9 @@ func Run(ctx context.Context, args []string, stdout io.Writer) error {
 	return writeResult(stdout, result.Claims, opts.format, claimRows)
 }
 
-// parseOptions validates flags and defaults the output format to JSON. It
-// prints requested help and returns flag.ErrHelp without loading cluster configuration.
+// parseOptions validates flags and defaults the output format to JSON without
+// loading cluster configuration. A help request returns flag.ErrHelp after
+// writing the usage text, or the write error if that fails.
 func parseOptions(args []string, help io.Writer) (options, error) {
 	var opts options
 	flags := flag.NewFlagSet("discovery", flag.ContinueOnError)
@@ -96,11 +98,16 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	})
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(help, "Usage: discovery [options]")
-			fmt.Fprintln(help, "Print migration PVCs or the selected volumes of a Pod.")
-			fmt.Fprintln(help, "This command only reads Kubernetes resources.")
-			flags.SetOutput(help)
+			const intro = "Usage: discovery [options]\n" +
+				"Print migration PVCs or the selected volumes of a Pod.\n" +
+				"This command only reads Kubernetes resources.\n"
+			// PrintDefaults cannot report write errors, so render to memory first.
+			var defaults strings.Builder
+			flags.SetOutput(&defaults)
 			flags.PrintDefaults()
+			if _, writeErr := io.WriteString(help, intro+defaults.String()); writeErr != nil {
+				return options{}, fmt.Errorf("write discovery help: %w", writeErr)
+			}
 		}
 		return options{}, err
 	}

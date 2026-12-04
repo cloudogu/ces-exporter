@@ -79,12 +79,12 @@ func (o ownerCandidate) matches(name string) bool {
 	return name != "" && slices.Contains(o.aliases, name)
 }
 
-// owners reads the Dogu and Component CRs for the requested categories and
-// returns their eligible owners or a Kubernetes read error.
-func (q *query) owners(selected selection) ([]ownerCandidate, error) {
+// owners reads Dogu and Component CRs with ctx for the selected categories.
+// It returns their eligible owners or a read or validation error.
+func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidate, error) {
 	var owners []ownerCandidate
 	if selected[DoguV2] || selected[DoguV3] {
-		dogus, err := q.reader.listDogus(q.ctx, q.namespace)
+		dogus, err := q.reader.listDogus(ctx, q.namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -96,7 +96,7 @@ func (q *query) owners(selected selection) ([]ownerCandidate, error) {
 		}
 	}
 	if selected[Component] {
-		components, err := q.ownersComponent(q.ctx, q.namespace)
+		components, err := q.ownersComponent(ctx, q.namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -165,8 +165,8 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	if namespace == "" {
 		return Inventory{}, fmt.Errorf("discovery requires a namespace")
 	}
-	query := r.newQuery(ctx, namespace)
-	owners, err := query.owners(selected)
+	query := r.newQuery(namespace)
+	owners, err := query.owners(ctx, selected)
 	if err != nil {
 		return Inventory{}, err
 	}
@@ -174,7 +174,7 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	for _, owner := range owners {
 		result.Owners = append(result.Owners, owner.Owner)
 		if owner.Category == DoguV2 {
-			if err := query.collectV2DataPVC(owner); err != nil {
+			if err := query.collectV2DataPVC(ctx, owner); err != nil {
 				return Inventory{}, err
 			}
 		}
@@ -193,7 +193,7 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 		return Inventory{}, err
 	}
 	for _, workload := range workloads {
-		if err := query.collect(workload, owners, nil); err != nil {
+		if err := query.collect(ctx, workload, owners, nil); err != nil {
 			return Inventory{}, err
 		}
 	}
@@ -236,12 +236,12 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	if work == nil {
 		return result, nil
 	}
-	query := r.newQuery(ctx, pod.Namespace)
-	owners, err := query.owners(selected)
+	query := r.newQuery(pod.Namespace)
+	owners, err := query.owners(ctx, selected)
 	if err != nil {
 		return PodSelection{}, err
 	}
-	if err := query.collect(*work, owners, pod); err != nil {
+	if err := query.collect(ctx, *work, owners, pod); err != nil {
 		return PodSelection{}, err
 	}
 	for _, volume := range pod.Spec.Volumes {

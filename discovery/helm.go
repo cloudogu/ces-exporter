@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -36,13 +37,14 @@ func (m releaseManifest) contains(ref ResourceRef) bool {
 }
 
 // releaseClaim reports whether the release declares backup-scope on the PVC
-// and whether that release declares both the workload and the PVC.
-func (q *query) releaseClaim(work workload, name string) (marked, declared bool, err error) {
+// and whether that release declares both the workload and the PVC. It reads
+// the release with ctx and returns lookup errors.
+func (q *query) releaseClaim(ctx context.Context, work workload, name string) (marked, declared bool, err error) {
 	release := work.meta.Annotations[helmReleaseName]
 	if release == "" || work.meta.Annotations[helmReleaseNamespace] != q.namespace {
 		return false, false, nil
 	}
-	manifest, err := q.release(release)
+	manifest, err := q.release(ctx, release)
 	if err != nil {
 		return false, false, fmt.Errorf("verify Helm ownership of %s %q and PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
 	}
@@ -51,13 +53,14 @@ func (q *query) releaseClaim(work workload, name string) (marked, declared bool,
 }
 
 // release finds and caches the highest deployed Helm revision stored as a
-// Secret in the queried namespace. Missing or unreadable revisions fail.
-func (q *query) release(name string) (releaseManifest, error) {
+// Secret in the queried namespace. It uses ctx for the Secret lookup and
+// returns an error if the revision is missing or unreadable.
+func (q *query) release(ctx context.Context, name string) (releaseManifest, error) {
 	if manifest, ok := q.releases[name]; ok {
 		return manifest, nil
 	}
 	selector := labels.Set{"owner": "helm", "name": name, "status": "deployed"}.AsSelector().String()
-	secrets, err := q.reader.kube.CoreV1().Secrets(q.namespace).List(q.ctx, metav1.ListOptions{LabelSelector: selector})
+	secrets, err := q.reader.kube.CoreV1().Secrets(q.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return nil, fmt.Errorf("list deployed revisions for Helm release %s/%s: %w", q.namespace, name, err)
 	}
@@ -90,27 +93,30 @@ func (q *query) release(name string) (releaseManifest, error) {
 	return manifest, nil
 }
 
-// decodeRelease verifies the stored release identity and indexes the supported
-// resources from its manifest.
+// decodeRelease reads the base64-encoded gzip payload from a Helm Secret,
+// verifies the release identity and deployed status, and indexes supported
+// resources. It returns no manifest on decoding, validation, or close errors.
 func decodeRelease(encoded []byte, name, namespace string) (releaseManifest, error) {
 	// Helm base64-encodes the gzip payload inside Secret data. The Kubernetes
 	// client has already decoded the outer encoding from the API.
-	var data io.Reader = base64.NewDecoder(base64.StdEncoding, bytes.NewReader(encoded))
+	data := base64.NewDecoder(base64.StdEncoding, bytes.NewReader(encoded))
 	compressed, err := gzip.NewReader(data)
 	if err != nil {
 		return nil, fmt.Errorf("open compressed release: %w", err)
 	}
-	defer compressed.Close()
-
 	var release struct {
 		Name      string
 		Namespace string
 		Info      struct{ Status string }
 		Manifest  string
 	}
-	decoder := json.NewDecoder(compressed)
-	if err := decoder.Decode(&release); err != nil {
-		return nil, fmt.Errorf("decode release metadata: %w", err)
+	decodeErr := json.NewDecoder(compressed).Decode(&release)
+	closeErr := compressed.Close()
+	if decodeErr != nil {
+		return nil, fmt.Errorf("decode release metadata: %w", decodeErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close compressed release: %w", closeErr)
 	}
 	if release.Name != name || release.Namespace != namespace || release.Info.Status != "deployed" {
 		return nil, fmt.Errorf("stored release identity or status does not match the deployed release")

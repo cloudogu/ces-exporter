@@ -13,11 +13,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// query accumulates claims and caches cluster reads for one
-// namespace or pod lookup. Callers discard it on required read or validation failures.
+// query accumulates claims and caches cluster reads for one namespace or pod
+// lookup. Methods receive the request context for API reads. Callers discard
+// the query state on required read or validation failures.
 type query struct {
 	reader     *reader
-	ctx        context.Context
 	namespace  string
 	claims     map[string]*Claim
 	pvcs       map[string]*corev1.PersistentVolumeClaim
@@ -25,25 +25,26 @@ type query struct {
 	releases   map[string]releaseManifest
 }
 
-// newQuery creates isolated state for a single discovery request.
-func (r *reader) newQuery(ctx context.Context, namespace string) *query {
+// newQuery creates empty caches and claim state for a discovery in namespace.
+func (r *reader) newQuery(namespace string) *query {
 	return &query{
-		reader: r, ctx: ctx, namespace: namespace,
-		claims:   map[string]*Claim{},
-		pvcs:     map[string]*corev1.PersistentVolumeClaim{},
-		releases: map[string]releaseManifest{},
+		reader:    r,
+		namespace: namespace,
+		claims:    map[string]*Claim{},
+		pvcs:      map[string]*corev1.PersistentVolumeClaim{},
+		releases:  map[string]releaseManifest{},
 	}
 }
 
 // collect resolves a workload's owner before following its claim references.
 // For V2 it checks the data PVC named by the owner CR. When pod is set,
-// collection is limited to claims that pod uses. Read and validation failures
-// are returned to the caller.
-func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod) error {
+// collection is limited to claims that pod uses. It uses ctx for API reads
+// and returns read and validation failures.
+func (q *query) collect(ctx context.Context, work workload, owners []ownerCandidate, pod *corev1.Pod) error {
 	if len(work.claimTemplates) == 0 && !hasClaimVolumes(work.template.Spec.Volumes) {
 		return nil
 	}
-	owner, err := q.workloadOwner(work, owners)
+	owner, err := q.workloadOwner(ctx, work, owners)
 	if err != nil || owner == nil {
 		return err
 	}
@@ -69,7 +70,7 @@ func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod)
 			continue
 		}
 		referenced[claim.ClaimName] = true
-		if err := q.collectExplicitClaim(*owner, work, claim.ClaimName); err != nil {
+		if err := q.collectExplicitClaim(ctx, *owner, work, claim.ClaimName); err != nil {
 			return err
 		}
 	}
@@ -77,16 +78,17 @@ func (q *query) collect(work workload, owners []ownerCandidate, pod *corev1.Pod)
 		return nil
 	}
 	for _, template := range work.claimTemplates {
-		if err := q.collectTemplateClaims(*owner, work, template, pod, podClaims); err != nil {
+		if err := q.collectTemplateClaims(ctx, *owner, work, template, pod, podClaims); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// workloadOwner returns the unique owner among the selected candidates.
+// workloadOwner returns the unique owner among the selected candidates or nil
+// if none matches. It uses ctx for Helm reads and propagates lookup errors.
 // Ambiguous matches return ErrConflictingOwnership.
-func (q *query) workloadOwner(work workload, owners []ownerCandidate) (*ownerCandidate, error) {
+func (q *query) workloadOwner(ctx context.Context, work workload, owners []ownerCandidate) (*ownerCandidate, error) {
 	var owner *ownerCandidate
 	for i := range owners {
 		candidate := &owners[i]
@@ -98,7 +100,7 @@ func (q *query) workloadOwner(work workload, owners []ownerCandidate) (*ownerCan
 		case DoguV3:
 			matches = candidate.ownsV3Workload(work)
 		case Component:
-			matches, err = q.ownsComponentWorkload(*candidate, work)
+			matches, err = q.ownsComponentWorkload(ctx, *candidate, work)
 		}
 		if err != nil {
 			return nil, err
@@ -116,19 +118,20 @@ func (q *query) workloadOwner(work workload, owners []ownerCandidate) (*ownerCan
 
 // collectExplicitClaim validates a workload PVC reference against its owner's
 // category rules. A V2 caller must supply the PVC named by the Dogu CR.
-// Missing expected claims, read errors, and validation failures are returned.
-func (q *query) collectExplicitClaim(owner ownerCandidate, work workload, name string) error {
+// It uses ctx to read PVCs and Helm releases, and returns errors for missing
+// expected claims, failed reads, and failed validation.
+func (q *query) collectExplicitClaim(ctx context.Context, owner ownerCandidate, work workload, name string) error {
 	var declaredBackupScope bool
 	if owner.Category != DoguV2 {
 		// A mount can point to an existingClaim. Require a release declaration
 		// before treating the reference as an expected migration claim.
-		marked, declared, err := q.releaseClaim(work, name)
+		marked, declared, err := q.releaseClaim(ctx, work, name)
 		if err != nil || !declared {
 			return err
 		}
 		declaredBackupScope = marked
 	}
-	pvc, err := q.getPVC(name)
+	pvc, err := q.getPVC(ctx, name)
 	if err != nil {
 		return fmt.Errorf("%s %q volume references PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
 	}
@@ -152,15 +155,16 @@ func missingClaim(owner ownerCandidate, work workload, name string) error {
 // collectTemplateClaims resolves a V3 or Component StatefulSet claim template
 // to existing ordinal-specific PVCs and checks the expected replica range.
 // A pod query checks only the ordinal and claim referenced by that pod.
-// Missing expected claims, read errors, and validation failures are returned.
-func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, template corev1.PersistentVolumeClaim, pod *corev1.Pod, podClaims map[string]bool) error {
+// It uses ctx for PVC reads and returns errors for missing expected claims,
+// failed reads, and failed validation.
+func (q *query) collectTemplateClaims(ctx context.Context, owner ownerCandidate, work workload, template corev1.PersistentVolumeClaim, pod *corev1.Pod, podClaims map[string]bool) error {
 	prefix := template.Name + "-" + work.ref.Name + "-"
 	if pod != nil {
 		name, ordinal, ok := work.podTemplateClaim(template.Name, pod.Name)
 		if !ok || !podClaims[name] {
 			return nil
 		}
-		pvc, err := q.getPVC(name)
+		pvc, err := q.getPVC(ctx, name)
 		if err != nil {
 			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 		}
@@ -172,7 +176,7 @@ func (q *query) collectTemplateClaims(owner ownerCandidate, work workload, templ
 		}
 		return q.addClaim(owner, work, pvc, &ordinal)
 	}
-	if err := q.listPVCs(); err != nil {
+	if err := q.listPVCs(ctx); err != nil {
 		return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 	}
 	// Include retained PVCs outside the desired range. Only the desired
@@ -228,12 +232,13 @@ func claimOrdinal(name, prefix string) (int32, bool) {
 	return int32(ordinal), err == nil && ordinal >= 0 && strconv.FormatInt(ordinal, 10) == suffix
 }
 
-// listPVCs loads the namespace PVCs into the query cache once.
-func (q *query) listPVCs() error {
+// listPVCs uses ctx to load namespace PVCs into the query cache on the first
+// successful call. It returns API read failures without marking the cache complete.
+func (q *query) listPVCs(ctx context.Context) error {
 	if q.pvcsListed {
 		return nil
 	}
-	list, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).List(q.ctx, metav1.ListOptions{})
+	list, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list PVCs in namespace %q: %w", q.namespace, err)
 	}
@@ -244,13 +249,13 @@ func (q *query) listPVCs() error {
 	return nil
 }
 
-// getPVC returns a cached or freshly read PVC. A nil PVC with no error means
-// the claim was absent.
-func (q *query) getPVC(name string) (*corev1.PersistentVolumeClaim, error) {
+// getPVC returns a cached PVC or fetches it using ctx. A nil PVC with no error
+// means the claim was absent. Other API read failures are returned.
+func (q *query) getPVC(ctx context.Context, name string) (*corev1.PersistentVolumeClaim, error) {
 	if pvc, ok := q.pvcs[name]; ok || q.pvcsListed {
 		return pvc, nil
 	}
-	pvc, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).Get(q.ctx, name, metav1.GetOptions{})
+	pvc, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		q.pvcs[name] = nil
 		return nil, nil
