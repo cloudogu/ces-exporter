@@ -20,26 +20,22 @@ var (
 	ErrConflictingOwnership = errors.New("conflicting PVC ownership")
 	// ErrUnsupportedBlockPVC indicates a selected PVC with volume mode Block.
 	ErrUnsupportedBlockPVC = errors.New("block PVC is unsupported")
-	// ErrUnsupportedWorkload indicates that a pod references a migration
-	// candidate through a workload without a supported export endpoint.
-	ErrUnsupportedWorkload = errors.New("workload kind is unsupported")
 )
 
 // Discovery inventories migration claims in one Kubernetes namespace per query.
 // Each query returns a complete result, which may be empty, or a zero result
-// and an error. Non-blocking findings are included in successful results.
+// and an error.
 type Discovery interface {
 	// Inventory selects V2 data PVCs by Dogu CR name and associates available workloads.
-	// It follows current workloads and claim templates for V3 and Components.
-	// It includes existing StatefulSet claims for inactive replicas
-	// and reports known unsupported controllers as findings.
+	// It follows Deployment and StatefulSet references for V3 and Components.
+	// It includes existing StatefulSet claims for inactive replicas.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
 	// ResolvePod returns the selected claims that the pod actually references
 	// and that belong to its current workload. For V2 it selects the data
 	// PVC named by the Dogu CR. The pod must have a namespace and may come
-	// from an admission request before it has been stored. A migration
-	// candidate on an unsupported controller returns ErrUnsupportedWorkload.
+	// from an admission request before it has been stored. A pod outside a
+	// Deployment or StatefulSet yields an empty selection.
 	ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error)
 }
 
@@ -83,13 +79,12 @@ type ClaimKey struct {
 	PVCName   string    `json:"pvcName"`
 }
 
-// Inventory contains the selected owners, claims, and non-blocking findings.
+// Inventory contains the selected owners and claims.
 // Owners can be present without claims. A claim appears once per key and
 // retains all of its workload references.
 type Inventory struct {
-	Owners   []Owner   `json:"owners"`
-	Claims   []Claim   `json:"claims"`
-	Findings []Finding `json:"findings,omitempty"`
+	Owners []Owner `json:"owners"`
+	Claims []Claim `json:"claims"`
 }
 
 // Claim describes a PVC and any discovered workloads that use it.
@@ -108,10 +103,9 @@ type ClaimWorkload struct {
 	PodNames        []string    `json:"podNames,omitempty"`
 }
 
-// PodSelection contains the selected mounts and non-blocking findings for a pod.
+// PodSelection contains the selected mounts in the order of the pod's volumes.
 type PodSelection struct {
-	Volumes  []PodVolume `json:"volumes"`
-	Findings []Finding   `json:"findings,omitempty"`
+	Volumes []PodVolume `json:"volumes"`
 }
 
 // PodVolume connects an entry from pod.spec.volumes to an inventory claim.
@@ -124,10 +118,4 @@ type PodVolume struct {
 type ResourceRef struct {
 	Kind string `json:"kind"`
 	Name string `json:"name"`
-}
-
-// Finding explains an observation that did not prevent a complete result.
-type Finding struct {
-	Resources []ResourceRef `json:"resources,omitempty"`
-	Message   string        `json:"message"`
 }

@@ -7,7 +7,6 @@ package discovery
 import (
 	mock "github.com/stretchr/testify/mock"
 	"k8s.io/client-go/kubernetes/typed/apps/v1"
-	v10 "k8s.io/client-go/kubernetes/typed/batch/v1"
 	v11 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
@@ -89,52 +88,6 @@ func (_c *MockKubernetes_AppsV1_Call) Return(appsV1Interface v1.AppsV1Interface)
 }
 
 func (_c *MockKubernetes_AppsV1_Call) RunAndReturn(run func() v1.AppsV1Interface) *MockKubernetes_AppsV1_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// BatchV1 provides a mock function for the type MockKubernetes
-func (_mock *MockKubernetes) BatchV1() v10.BatchV1Interface {
-	ret := _mock.Called()
-
-	if len(ret) == 0 {
-		panic("no return value specified for BatchV1")
-	}
-
-	var r0 v10.BatchV1Interface
-	if returnFunc, ok := ret.Get(0).(func() v10.BatchV1Interface); ok {
-		r0 = returnFunc()
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(v10.BatchV1Interface)
-		}
-	}
-	return r0
-}
-
-// MockKubernetes_BatchV1_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'BatchV1'
-type MockKubernetes_BatchV1_Call struct {
-	*mock.Call
-}
-
-// BatchV1 is a helper method to define mock.On call
-func (_e *MockKubernetes_Expecter) BatchV1() *MockKubernetes_BatchV1_Call {
-	return &MockKubernetes_BatchV1_Call{Call: _e.mock.On("BatchV1")}
-}
-
-func (_c *MockKubernetes_BatchV1_Call) Run(run func()) *MockKubernetes_BatchV1_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run()
-	})
-	return _c
-}
-
-func (_c *MockKubernetes_BatchV1_Call) Return(batchV1Interface v10.BatchV1Interface) *MockKubernetes_BatchV1_Call {
-	_c.Call.Return(batchV1Interface)
-	return _c
-}
-
-func (_c *MockKubernetes_BatchV1_Call) RunAndReturn(run func() v10.BatchV1Interface) *MockKubernetes_BatchV1_Call {
 	_c.Call.Return(run)
 	return _c
 }

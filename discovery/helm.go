@@ -144,8 +144,9 @@ type manifestResource struct {
 	Items []manifestResource
 }
 
-// addTo indexes supported objects in the release namespace, including objects
-// nested in a List. An omitted object namespace inherits the release namespace.
+// addTo indexes PVCs, Deployments, and StatefulSets in the release namespace,
+// including objects nested in a List. A PVC's value records whether it declares
+// backup-scope. An omitted object namespace inherits the release namespace.
 func (r manifestResource) addTo(manifest releaseManifest, namespace string) {
 	if r.Kind == "List" && r.APIVersion == "v1" {
 		for _, item := range r.Items {
@@ -162,11 +163,5 @@ func (r manifestResource) addTo(manifest releaseManifest, namespace string) {
 		manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = marked
 	case r.APIVersion == "apps/v1" && (r.Kind == deploymentKind || r.Kind == statefulSetKind):
 		manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = false
-	default:
-		// Unsupported workloads still need release evidence before their PVCs
-		// can be reported as migration candidates.
-		if _, known := findUnsupportedKind(r.APIVersion, r.Kind); known {
-			manifest[ResourceRef{Kind: r.Kind, Name: r.Metadata.Name}] = false
-		}
 	}
 }

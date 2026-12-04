@@ -21,19 +21,18 @@ import (
 
 // options holds the Kubernetes target, scope, and output format of one read-only query.
 type options struct {
-	kubeconfig  string
-	context     string
-	namespace   string
-	podName     string
-	output      string
-	prettyPrint bool
-	categories  []discovery.Category
+	kubeconfig string
+	context    string
+	namespace  string
+	podName    string
+	format     string
+	categories []discovery.Category
 }
 
 // Run executes one query through the public discovery library. It writes the
-// claim or pod-volume list to stdout as JSON or YAML and any findings to
-// stderr. A query failure returns an error before writing inventory output.
-func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+// claims or pod volumes to stdout as JSON, YAML, or a table. Configuration,
+// query, encoding, and write failures are returned to the caller.
+func Run(ctx context.Context, args []string, stdout io.Writer) error {
 	opts, err := parseOptions(args, stdout)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -55,17 +54,18 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("resolve pod %q in namespace %q: %w", pod.Name, namespace, err)
 		}
-		return writeResult(stdout, stderr, result.Volumes, result.Findings, opts.prettyPrint)
+		return writeResult(stdout, result.Volumes, opts.format, podVolumeRows)
 	}
 
 	result, err := client.Inventory(ctx, namespace, opts.categories...)
 	if err != nil {
 		return fmt.Errorf("inventory namespace %q: %w", namespace, err)
 	}
-	return writeResult(stdout, stderr, result.Claims, result.Findings, opts.prettyPrint)
+	return writeResult(stdout, result.Claims, opts.format, claimRows)
 }
 
-// parseOptions validates flags and prints help without loading cluster configuration.
+// parseOptions validates flags and defaults the output format to JSON. It
+// prints requested help and returns flag.ErrHelp without loading cluster configuration.
 func parseOptions(args []string, help io.Writer) (options, error) {
 	var opts options
 	flags := flag.NewFlagSet("discovery", flag.ContinueOnError)
@@ -82,8 +82,8 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 		opts.podName = name
 		return nil
 	})
-	flags.StringVar(&opts.output, "output", "json", "Output format (json)")
-	flags.BoolVar(&opts.prettyPrint, "prettyprint", false, "Print the result as a readable YAML list")
+	flags.StringVar(&opts.format, "format", "json", "Output format (json, yaml, or list)")
+	flags.StringVar(&opts.format, "output", "json", "Alias for --format")
 	flags.Func("category", "doguv2, doguv3, or component (repeat to combine, default selects all)", func(value string) error {
 		category := discovery.Category(value)
 		switch category {
@@ -98,7 +98,7 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(help, "Usage: discovery [options]")
 			fmt.Fprintln(help, "Print migration PVCs or the selected volumes of a Pod.")
-			fmt.Fprintln(help, "Findings are written to stderr. This command only reads Kubernetes resources.")
+			fmt.Fprintln(help, "This command only reads Kubernetes resources.")
 			flags.SetOutput(help)
 			flags.PrintDefaults()
 		}
@@ -107,10 +107,12 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	if flags.NArg() != 0 {
 		return options{}, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
-	if opts.output != "json" {
-		return options{}, fmt.Errorf("unsupported output format %q", opts.output)
+	switch opts.format {
+	case "json", "yaml", "list":
+		return opts, nil
+	default:
+		return options{}, fmt.Errorf("unsupported output format %q: expected json, yaml, or list", opts.format)
 	}
-	return opts, nil
 }
 
 // clusterDiscovery resolves the kubeconfig context, constructs the cluster
@@ -145,18 +147,19 @@ func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Inter
 	return discovery.New(kube, dogus, components), kube.CoreV1(), namespace, nil
 }
 
-// writeResult emits findings to stderr and writes a JSON array or a readable
-// YAML list to stdout. It returns the first encoding or write error.
-func writeResult[T any](stdout, stderr io.Writer, items []T, findings []discovery.Finding, prettyPrint bool) error {
-	for _, finding := range findings {
-		if _, err := fmt.Fprintf(stderr, "finding: %s\n", finding.Message); err != nil {
-			return fmt.Errorf("write discovery finding: %w", err)
-		}
-	}
+// writeResult writes items in the validated format and uses tableRows for list
+// output. Nil items are treated as an empty slice. Encoding and write failures
+// are returned to the caller.
+func writeResult[T any](stdout io.Writer, items []T, format string, tableRows func([]T) [][]string) error {
 	if items == nil {
 		items = []T{}
 	}
-	if prettyPrint {
+	switch format {
+	case "list":
+		if err := writeTable(stdout, tableRows(items)); err != nil {
+			return fmt.Errorf("write discovery result: %w", err)
+		}
+	case "yaml":
 		data, err := yaml.Marshal(items)
 		if err != nil {
 			return fmt.Errorf("format discovery result: %w", err)
@@ -164,10 +167,10 @@ func writeResult[T any](stdout, stderr io.Writer, items []T, findings []discover
 		if _, err := stdout.Write(data); err != nil {
 			return fmt.Errorf("write discovery result: %w", err)
 		}
-		return nil
-	}
-	if err := json.NewEncoder(stdout).Encode(items); err != nil {
-		return fmt.Errorf("write discovery result: %w", err)
+	default:
+		if err := json.NewEncoder(stdout).Encode(items); err != nil {
+			return fmt.Errorf("write discovery result: %w", err)
+		}
 	}
 	return nil
 }

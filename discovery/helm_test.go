@@ -72,7 +72,6 @@ func TestInventoryStandaloneHelmClaims(t *testing.T) {
 		{Workload: ResourceRef{"Deployment", "auxiliary"}, DesiredReplicas: 1},
 		{Workload: ResourceRef{"Deployment", "deploy"}, DesiredReplicas: 1},
 	}}}, got.Claims)
-	require.Empty(t, got.Findings)
 }
 
 // TestInventoryStandaloneClaimValidation checks live and rendered ownership,

@@ -33,11 +33,6 @@ type workload struct {
 	claimTemplates []corev1.PersistentVolumeClaim
 }
 
-// supported reports whether the workload can contribute claims to the inventory.
-func (w workload) supported() bool {
-	return w.ref.Kind == deploymentKind || w.ref.Kind == statefulSetKind
-}
-
 // deployment converts a Deployment to the common workload representation.
 func deployment(d *appsv1.Deployment) workload {
 	return workload{
@@ -97,16 +92,16 @@ func appController(ref *metav1.OwnerReference, kind string) bool {
 	return ref != nil && ref.APIVersion == appsv1.SchemeGroupVersion.String() && ref.Kind == kind
 }
 
-// podWorkload follows the pod's controller references to a supported workload
-// or to a known unsupported controller for diagnostics.
+// podWorkload follows controller references to a StatefulSet or, through a
+// ReplicaSet, a Deployment. It returns nil when neither applies and reports
+// controller read or UID verification failures.
 func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, error) {
-	apps := r.kube.AppsV1()
 	ref := metav1.GetControllerOf(pod)
 	// The same name can be reused after deletion. Verify the UID at each hop
 	// so an old pod cannot resolve to a replacement workload.
 	switch {
 	case appController(ref, statefulSetKind):
-		set, err := apps.StatefulSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		set, err := r.kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolve StatefulSet %q for Pod %q: %w", ref.Name, pod.Name, err)
 		}
@@ -116,6 +111,7 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 		}
 		return nil, fmt.Errorf("StatefulSet %q UID does not match the controller of Pod %q", ref.Name, pod.Name)
 	case appController(ref, replicaSetKind):
+		apps := r.kube.AppsV1()
 		replicaSet, err := apps.ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("resolve ReplicaSet %q for Pod %q: %w", ref.Name, pod.Name, err)
@@ -125,12 +121,7 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 		}
 		parent := metav1.GetControllerOf(replicaSet)
 		if !appController(parent, deploymentKind) {
-			// A standalone ReplicaSet has a template but no Deployment endpoint.
-			work := workload{
-				ref:  ResourceRef{Kind: replicaSetKind, Name: replicaSet.Name},
-				meta: replicaSet.ObjectMeta, template: replicaSet.Spec.Template,
-			}
-			return &work, nil
+			return nil, nil
 		}
 		deploy, err := apps.Deployments(pod.Namespace).Get(ctx, parent.Name, metav1.GetOptions{})
 		if err != nil {
@@ -142,7 +133,7 @@ func (r *reader) podWorkload(ctx context.Context, pod *corev1.Pod) (*workload, e
 		}
 		return nil, fmt.Errorf("Deployment %q UID does not match the controller of ReplicaSet %q", parent.Name, replicaSet.Name)
 	default:
-		return r.unsupportedPodWorkload(ctx, pod, ref)
+		return nil, nil
 	}
 }
 

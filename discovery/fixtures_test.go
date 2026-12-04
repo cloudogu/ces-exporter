@@ -16,13 +16,11 @@ import (
 	dogufake "github.com/cloudogu/k8s-dogu-lib/v3/client/fake"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
-	batchclient "k8s.io/client-go/kubernetes/typed/batch/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -61,16 +59,11 @@ func newDiscoveryFixture(t *testing.T, objects ...runtime.Object) *discoveryFixt
 	return f
 }
 
-// discovery connects the fixture clients to the real Discovery. An optional batch
-// client replaces the default so a test can exercise a generated typed workload mock.
-func (f *discoveryFixture) discovery(batch ...batchclient.BatchV1Interface) Discovery {
+// discovery connects the fixture's Apps, Core, Dogu and Component clients
+// to a Discovery that the test can query.
+func (f *discoveryFixture) discovery() Discovery {
 	f.kube.EXPECT().AppsV1().Return(f.builtIn.AppsV1()).Maybe()
 	f.kube.EXPECT().CoreV1().Return(f.builtIn.CoreV1()).Maybe()
-	if len(batch) == 1 {
-		f.kube.EXPECT().BatchV1().Return(batch[0]).Maybe()
-	} else {
-		f.kube.EXPECT().BatchV1().Return(f.builtIn.BatchV1()).Maybe()
-	}
 	return New(f.kube, f.dogus, f)
 }
 
@@ -102,31 +95,6 @@ func (c *fixtureComponentClient) List(_ context.Context, options metav1.ListOpti
 		}
 	}
 	return list, nil
-}
-
-// fixtureCronJobs adapts the generated read mock to Kubernetes' full CronJob client.
-type fixtureCronJobs struct {
-	batchclient.CronJobInterface
-	read *mockTypedWorkloadClient[*batchv1.CronJob, batchv1.CronJobList]
-}
-
-// List forwards the namespace-scoped read to the generated mock.
-func (c fixtureCronJobs) List(ctx context.Context, options metav1.ListOptions) (*batchv1.CronJobList, error) {
-	return c.read.List(ctx, options)
-}
-
-// fixtureBatch exposes a mocked CronJob client alongside the ordinary fixture batch clients.
-type fixtureBatch struct {
-	batchclient.BatchV1Interface
-	t        *testing.T
-	cronJobs fixtureCronJobs
-}
-
-// CronJobs returns the configured client and checks the requested namespace.
-func (b fixtureBatch) CronJobs(namespace string) batchclient.CronJobInterface {
-	b.t.Helper()
-	require.Equal(b.t, fixtureNamespace, namespace)
-	return b.cronJobs
 }
 
 // fixtureMeta returns fresh namespaced metadata with a predictable, nonempty UID.
@@ -206,35 +174,6 @@ func fixtureStatefulSet(meta metav1.ObjectMeta, start, replicas int32, claims ..
 // controller references in meta, using the supplied volumes as its pod template.
 func fixtureReplicaSet(meta metav1.ObjectMeta, volumes ...corev1.Volume) *appsv1.ReplicaSet {
 	return &appsv1.ReplicaSet{ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Template: fixtureTemplate(volumes...)}}
-}
-
-// fixtureController is a Kubernetes object that can seed a fake client and serve as a controller reference.
-type fixtureController interface {
-	runtime.Object
-	metav1.Object
-}
-
-// fixtureDiagnosticController creates an unsupported workload and returns its
-// API version for pod ownership references. An unknown kind fails the test.
-func fixtureDiagnosticController(t *testing.T, kind string, meta metav1.ObjectMeta, volumes ...corev1.Volume) (fixtureController, string) {
-	t.Helper()
-	template := fixtureTemplate(volumes...)
-	switch kind {
-	case "CronJob":
-		spec := batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: template}}}
-		return &batchv1.CronJob{ObjectMeta: meta, Spec: spec}, "batch/v1"
-	case "Job":
-		return &batchv1.Job{ObjectMeta: meta, Spec: batchv1.JobSpec{Template: template}}, "batch/v1"
-	case "DaemonSet":
-		return &appsv1.DaemonSet{ObjectMeta: meta, Spec: appsv1.DaemonSetSpec{Template: template}}, "apps/v1"
-	case "ReplicaSet":
-		return fixtureReplicaSet(meta, volumes...), "apps/v1"
-	case "ReplicationController":
-		return &corev1.ReplicationController{ObjectMeta: meta, Spec: corev1.ReplicationControllerSpec{Template: &template}}, "v1"
-	default:
-		t.Fatalf("no fixture for controller kind %q", kind)
-		return nil, ""
-	}
 }
 
 // fixtureReleaseAnnotations returns Helm metadata for a release in the fixture namespace.

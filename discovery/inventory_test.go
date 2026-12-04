@@ -92,7 +92,43 @@ func TestInventoryMixedOwners(t *testing.T) {
 			{Workload: ResourceRef{"Deployment", "legacy-app"}, DesiredReplicas: 1, PodNames: []string{"legacy-a", "legacy-z"}},
 		}},
 	}, got.Claims)
-	require.Empty(t, got.Findings)
+}
+
+// TestDiscoverySkipsUnsupportedWorkloads verifies that a Job and a standalone
+// ReplicaSet contribute no workload references or pod volumes for a V2 data PVC.
+func TestDiscoverySkipsUnsupportedWorkloads(t *testing.T) {
+	volume := fixtureVolume("data", "legacy")
+	job := &batchv1.Job{ObjectMeta: fixtureMeta("job"), Spec: batchv1.JobSpec{Template: fixtureTemplate(volume)}}
+	rs := fixtureReplicaSet(fixtureMeta("standalone"), volume)
+	job.Labels = map[string]string{doguv2.DoguLabelName: "legacy"}
+	rs.Labels = job.Labels
+	f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""), fixturePVC("legacy", nil), job, rs)
+	discover := f.discovery()
+
+	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, DoguV2)
+	require.NoError(t, err)
+	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, Workloads: []ClaimWorkload{}}}, inventory.Claims)
+	// Inventory needs the direct V2 PVC read and the two supported workload lists.
+	require.Len(t, f.builtIn.Actions(), 3)
+	for _, action := range f.builtIn.Actions() {
+		require.Contains(t, []string{"persistentvolumeclaims", "deployments", "statefulsets"}, action.GetResource().Resource)
+	}
+
+	f.builtIn.ClearActions()
+	jobPod := fixturePod("job-pod", []metav1.OwnerReference{fixtureRef("batch/v1", "Job", job)}, volume)
+	selection, err := discover.ResolvePod(t.Context(), jobPod, DoguV2)
+	require.NoError(t, err)
+	require.Empty(t, selection.Volumes)
+	require.Empty(t, f.builtIn.Actions())
+
+	rsPod := fixturePod("standalone-pod", []metav1.OwnerReference{fixtureRef("apps/v1", "ReplicaSet", rs)}, volume)
+	selection, err = discover.ResolvePod(t.Context(), rsPod, DoguV2)
+	require.NoError(t, err)
+	require.Empty(t, selection.Volumes)
+	// A ReplicaSet must be read once to determine whether it belongs to a Deployment.
+	actions := f.builtIn.Actions()
+	require.Len(t, actions, 1)
+	require.True(t, actions[0].Matches("get", "replicasets"))
 }
 
 // TestInventoryLegacyEndpointFallback checks V2 data discovery with no mounted workload
@@ -239,7 +275,6 @@ func TestInventoryKubernetesReadFailures(t *testing.T) {
 		{"data claim", "get", "persistentvolumeclaims", "read data PVC"},
 		{"deployments", "list", "deployments", "list Deployments"},
 		{"stateful sets", "list", "statefulsets", "list StatefulSets"},
-		{"unsupported workloads", "list", "daemonsets", "list DaemonSet"},
 		{"pod enrichment", "list", "pods", "list Pods"},
 		{"replica set enrichment", "get", "replicasets", "read ReplicaSet"},
 	} {
@@ -262,21 +297,4 @@ func TestInventoryKubernetesReadFailures(t *testing.T) {
 			require.Zero(t, got)
 		})
 	}
-}
-
-// TestInventoryCronJobListMock exercises the generated typed client mock and verifies
-// that diagnostic list failures carry the controller kind and preserve their cause.
-func TestInventoryCronJobListMock(t *testing.T) {
-	f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""))
-	read := newMockTypedWorkloadClient[*batchv1.CronJob, batchv1.CronJobList](t)
-	denied := errors.New("cannot list scheduled jobs")
-	// The typed mock checks the exact request and fails the first diagnostic list.
-	read.EXPECT().List(t.Context(), metav1.ListOptions{}).Return(nil, denied).Once()
-	batch := fixtureBatch{BatchV1Interface: f.builtIn.BatchV1(), t: t, cronJobs: fixtureCronJobs{read: read}}
-
-	got, err := f.discovery(batch).Inventory(t.Context(), fixtureNamespace, DoguV2)
-
-	require.ErrorIs(t, err, denied)
-	require.ErrorContains(t, err, "list CronJob")
-	require.Zero(t, got)
 }

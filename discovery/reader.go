@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apps "k8s.io/client-go/kubernetes/typed/apps/v1"
-	batch "k8s.io/client-go/kubernetes/typed/batch/v1"
 	core "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
@@ -29,8 +28,9 @@ const (
 
 // Kubernetes supplies clients for the built-in resources Discovery reads.
 type Kubernetes interface {
+	// AppsV1 supplies access to Deployments, StatefulSets, and ReplicaSets.
 	AppsV1() apps.AppsV1Interface
-	BatchV1() batch.BatchV1Interface
+	// CoreV1 supplies access to PVCs, Pods, and Helm release Secrets.
 	CoreV1() core.CoreV1Interface
 }
 
@@ -154,8 +154,9 @@ func shortDoguName(name string) string {
 }
 
 // Inventory collects eligible owners and claims. It looks up each V2 Dogu's
-// data PVC by the CR name. Other claims qualify through their workload and
-// provenance. Read or validation errors discard the inventory.
+// data PVC by the CR name. Other claims qualify through Deployment or
+// StatefulSet references and provenance. Read or validation errors discard
+// the inventory.
 func (r *reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -196,10 +197,6 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 			return Inventory{}, err
 		}
 	}
-	if err := query.collectUnsupported(owners); err != nil {
-		return Inventory{}, err
-	}
-	result.Findings = query.findings
 	// Pod references enriches the inventory after the claims have been selected.
 	for _, claim := range query.claims {
 		if len(claim.Workloads) == 0 {
@@ -216,9 +213,10 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	return result, nil
 }
 
-// ResolvePod resolves the controller of the supplied pod and reports the pod's
-// volume names for claims that qualify under the current workload. For V2 it
-// matches the data PVC named by the Dogu CR. Errors discard the selection.
+// ResolvePod reports the pod's volume names for claims that qualify under
+// its current Deployment or StatefulSet. Other pods yield an empty selection.
+// For V2 it matches the data PVC named by the Dogu CR. Read or validation
+// errors discard the selection.
 func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -245,15 +243,6 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	}
 	if err := query.collect(*work, owners, pod); err != nil {
 		return PodSelection{}, err
-	}
-	// A diagnostic from a namespace inventory becomes a blocking error when
-	// asking for concrete mounts on that pod, since it cannot be exported.
-	if len(query.findings) > 0 {
-		messages := make([]string, 0, len(query.findings))
-		for _, finding := range query.findings {
-			messages = append(messages, finding.Message)
-		}
-		return PodSelection{}, fmt.Errorf("%w: Pod %q: %s", ErrUnsupportedWorkload, pod.Name, strings.Join(messages, ", "))
 	}
 	for _, volume := range pod.Spec.Volumes {
 		claim := volume.PersistentVolumeClaim

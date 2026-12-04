@@ -25,7 +25,7 @@ func (_ *query) ownersV2(dogus []doguResource) []ownerCandidate {
 // collectV2DataPVC adds the legacy data PVC named by the V2 Dogu CR, as in
 // Dogu.GetDataPVC. A Dogu can have no persistent data. A current workload
 // reference to an absent data PVC is checked separately during collection.
-// Read errors, contradictory labels, and block mode abort the inventory.
+// Read errors, conflicting ownership, and block mode abort the inventory.
 func (q *query) collectV2DataPVC(owner ownerCandidate) error {
 	pvc, err := q.getPVC(owner.Name)
 	if err != nil {
@@ -38,9 +38,6 @@ func (q *query) collectV2DataPVC(owner ownerCandidate) error {
 		return err
 	}
 	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
-	if err := q.recordClaimOwner(key); err != nil {
-		return err
-	}
 	_, err = q.inventoryClaim(key, pvc)
 	return err
 }
