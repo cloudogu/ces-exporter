@@ -69,4 +69,10 @@ Mit `--pod <name>` fragst du die Volumes eines vorhandenen Pods im Cluster ab.
 go run ./cmd/discovery --context ces-test --namespace ecosystem --pod nexus-0
 ```
 
-Die CLI gibt je nach Abfrage PVCs oder Pod-Volumes aus. Ohne Formatangabe oder mit `--format json` liefert sie ein JSON-Array. `--format yaml` gibt dieselben Daten als YAML-Liste aus. `--format list` zeigt eine Tabelle mit Spaltenüberschriften. Die PVC-Tabelle zeigt eine Zeile pro PVC und zugehörigem Workload. PVCs ohne Workload erscheinen ebenfalls. Die Pod-Tabelle zeigt eine Zeile pro ausgewähltem Volume.
+### Ausgabeformat
+
+Mit `--format` wählst du das Ausgabeformat für die Namespace- und die Pod-Abfrage. Ohne Angabe oder mit `--format json` gibt die CLI ein JSON-Array aus. `--format yaml` liefert dieselben Daten als YAML-Liste. `--format list` zeigt eine lesbare Tabelle mit Spaltenüberschriften. Die PVC-Tabelle enthält eine Zeile pro PVC und zugehörigem Workload. PVCs ohne Workload erhalten eine eigene Zeile. Die Pod-Tabelle enthält eine Zeile pro ausgewähltem Volume.
+
+```bash
+go run ./cmd/discovery --context ces-test --namespace ecosystem --category doguv3 --format list
+```
