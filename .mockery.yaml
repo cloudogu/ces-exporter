@@ -1,14 +1,13 @@
-with-expecter: true
 all: true
-exclude: ["vendor"]
 recursive: true
-inpackage: true
+exclude-subpkg-regex:
+  - '(^|/)vendor(/|$)'
 include-auto-generated: false
-mockname: "{{.Mock}}{{.InterfaceName | camelcase }}"
+template: testify
+# Preserve the names and per-interface files used by the existing tests.
+structname: "{{.Mock}}{{.InterfaceName | firstUpper}}"
 filename: "mock_{{.InterfaceName}}_test.go"
 dir: "{{.InterfaceDir}}"
 
 packages:
-  github.com/cloudogu/ces-exporter:
-    config:
-      recursive: True
+  github.com/cloudogu/ces-exporter: {}
