@@ -64,6 +64,11 @@ rules:
       - get
       - list
       - update
+  {{- if .Values.webhook.enabled }}
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets, replicasets]
+    verbs: [get]
+  {{- end }}
   - apiGroups:
       - "k8s.cloudogu.com"
       - "k8s.cloudogu.com/v1"

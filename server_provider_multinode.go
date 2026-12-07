@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/cloudogu/ces-exporter/configuration"
 	"github.com/cloudogu/ces-exporter/core"
@@ -19,6 +20,8 @@ import (
 	rclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// multinodeControllerProvider holds the clients and optional admission server
+// for a Multinode exporter.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
 	doguClient      ecosystemDogusClient
@@ -26,8 +29,11 @@ type multinodeControllerProvider struct {
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
 	rtclient        rclient.Client
+	exportWebhook   *http.Server
 }
 
+// newMultinodeControllerProvider creates the cluster clients for the existing
+// controllers and the optional export webhook. Setup errors abort startup.
 func newMultinodeControllerProvider(config core.Configuration) (*multinodeControllerProvider, error) {
 	clusterConfig, err := ctrl.GetConfig()
 	if err != nil {
@@ -55,6 +61,10 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
 	}
+	webhook, err := newExportWebhook(clusterConfig, config, cl, componentClient)
+	if err != nil {
+		return nil, err
+	}
 
 	return &multinodeControllerProvider{
 		componentClient: componentClient,
@@ -63,6 +73,7 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		config:          &config,
 		bclient:         bclient,
 		rtclient:        rtclient,
+		exportWebhook:   webhook,
 	}, nil
 }
 

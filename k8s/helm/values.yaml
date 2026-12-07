@@ -23,3 +23,6 @@ publicKey:
   configMapName: "ces-importer-public-key"
   configMapDataKey: "publicKey"
   data: ""
+webhook:
+  enabled: false
+  sidecarImage: "registry.cloudogu.com/k8s/rsync-sidecar:1.1.2"

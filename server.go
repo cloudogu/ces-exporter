@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cloudogu/ces-exporter/configuration"
@@ -48,13 +48,18 @@ type controllerProvider interface {
 	createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller)
 }
 
+// server runs the exporter HTTP API and optional HTTPS admission endpoint.
 type server struct {
 	config             *core.Configuration
 	controllerProvider controllerProvider
+	exportWebhook      *http.Server
 }
 
+// newServer creates the exporter for the configured CES mode and returns
+// initialization failures before serving requests.
 func newServer(config core.Configuration) (*server, error) {
 	var provider controllerProvider
+	var webhook *http.Server
 	if config.IsClassic {
 		var err error
 		provider, err = newClassicControllerProvider(&config)
@@ -67,19 +72,24 @@ func newServer(config core.Configuration) (*server, error) {
 			return nil, fmt.Errorf("failed to register BackupSchedule scheme: %w", err)
 		}
 
-		provider, err = newMultinodeControllerProvider(config)
+		multinode, err := newMultinodeControllerProvider(config)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create multinode controller provider: %w", err)
 		}
+		provider = multinode
+		webhook = multinode.exportWebhook
 	}
 	return &server{
 		controllerProvider: provider,
 		config:             &config,
+		exportWebhook:      webhook,
 	}, nil
 }
 
+// run serves the exporter until context cancellation or process termination.
+// It shuts down both listeners and returns unexpected admission listener errors.
 func (s *server) run(ctx context.Context) error {
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
+	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	srv := s.createEndpoints(ctx)
@@ -94,22 +104,33 @@ func (s *server) run(ctx context.Context) error {
 			slog.Error("error start serving.", "err", err)
 		}
 	}()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-ctx.Done()
-		slog.Info("shutting down...")
-		shutdownCtx := context.Background()
-		shutdownCtx, cancel := context.WithTimeout(shutdownCtx, 10*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil { //nolint:contextcheck
-			slog.Error("error shutting down http server.", "err", err)
-		}
-	}()
-	wg.Wait()
+	var webhookErrors chan error
+	if s.exportWebhook != nil {
+		webhookErrors = make(chan error, 1)
+		go func() { webhookErrors <- s.exportWebhook.ListenAndServeTLS("", "") }()
+	}
 
-	return nil
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case err := <-webhookErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			serveErr = fmt.Errorf("serve export webhook: %w", err)
+		}
+	}
+
+	slog.Info("shutting down...")
+	shutdownCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stop()
+	if s.exportWebhook != nil {
+		if err := s.exportWebhook.Shutdown(shutdownCtx); err != nil {
+			slog.Error("error shutting down export webhook", "err", err)
+		}
+	}
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Error("error shutting down http server.", "err", err)
+	}
+	return serveErr
 }
 
 func (s *server) createEndpoints(ctx context.Context) http.Handler {
