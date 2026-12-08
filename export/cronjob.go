@@ -7,13 +7,18 @@ import (
 
 	"github.com/adhocore/gronx"
 	"github.com/adhocore/gronx/pkg/tasker"
+	"github.com/cloudogu/ces-exporter/internal/exportwebhook"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 )
 
-// CronJob is a multinode specific export implementation which puts dogu pods into export mode.
+// CronJob schedules activation of the Multinode webhook export mode.
 type CronJob struct {
 	namespace   string
-	doguClient  doguClient
+	configMaps  configMaps
+	restarter   *PodRestarter
 	expr        string
 	taskr       taskRunner
 	verboseCron bool
@@ -29,10 +34,14 @@ type taskRunner interface {
 
 type newTaskerFunc func(opt tasker.Option) taskRunner
 
-func NewCronJob(expr string, doguClient doguClient, namespace string, verboseCron bool) *CronJob {
+// NewCronJob configures a job with a ConfigMap client scoped to namespace.
+// A nil restarter allows mode updates without Pod replacement when the webhook is disabled.
+// Run validates the cron expression and starts the schedule.
+func NewCronJob(expr string, configMaps configMaps, namespace string, verboseCron bool, restarter *PodRestarter) *CronJob {
 	return &CronJob{
 		namespace:   namespace,
-		doguClient:  doguClient,
+		configMaps:  configMaps,
+		restarter:   restarter,
 		expr:        expr,
 		verboseCron: verboseCron,
 		newTasker: func(opt tasker.Option) taskRunner {
@@ -64,26 +73,52 @@ func (cj *CronJob) Stop() {
 	}
 }
 
-// callCronJob handles the actual exporter
+// callCronJob enables webhook export mode, then replaces discovered Pods when
+// configured. It logs failures without returning a scheduler error.
 func (cj *CronJob) callCronJob(ctx context.Context) (int, error) {
 	slog.Info("start export mode cronjob due to timetable ")
-	dogus, err := cj.doguClient.List(ctx, metav1.ListOptions{})
-	if err != nil {
-		slog.Error("Error while getting dogu list", "err", err)
+	if err := cj.enableWebhookExportMode(ctx); err != nil {
+		slog.Error("Error while enabling webhook export mode", "name", exportwebhook.ModeConfigMapName, "err", err)
 		return 0, nil
 	}
-	for _, d := range dogus.Items {
-		if !d.Spec.ExportMode {
-			slog.Info(fmt.Sprintf("Activate export mode for dogu '%s'", d.Spec.Name))
-			d.Spec.ExportMode = true
-			_, err := cj.doguClient.Update(ctx, &d, metav1.UpdateOptions{})
-			if err != nil {
-				slog.Error("Error while activating export mode", "err", err)
-			}
+	if cj.restarter != nil {
+		if err := cj.restarter.restart(ctx); err != nil {
+			slog.ErrorContext(ctx, "Error while replacing export Pods", "namespace", cj.namespace, "err", err)
+			return 0, nil
 		}
 	}
 
 	// the cron job does not fail. All errors will be logged
 	slog.Info("export mode cron job finished")
 	return 0, nil
+}
+
+// enableWebhookExportMode creates the webhook ConfigMap or sets its exportMode
+// entry to "true", preserving all other data. It returns API errors after
+// retrying concurrent creates or updates against the latest ConfigMap.
+func (cj *CronJob) enableWebhookExportMode(ctx context.Context) error {
+	return retry.OnError(retry.DefaultRetry, func(err error) bool {
+		return apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err)
+	}, func() error {
+		configMap, err := cj.configMaps.Get(ctx, exportwebhook.ModeConfigMapName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err = cj.configMaps.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: exportwebhook.ModeConfigMapName, Namespace: cj.namespace},
+				Data:       map[string]string{exportwebhook.ExportModeDataKey: "true"},
+			}, metav1.CreateOptions{})
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if configMap.Data[exportwebhook.ExportModeDataKey] == "true" {
+			return nil
+		}
+		if configMap.Data == nil {
+			configMap.Data = make(map[string]string)
+		}
+		configMap.Data[exportwebhook.ExportModeDataKey] = "true"
+		_, err = cj.configMaps.Update(ctx, configMap, metav1.UpdateOptions{})
+		return err
+	})
 }

@@ -22,8 +22,10 @@ import (
 const (
 	// Path is the HTTPS endpoint registered with the Kubernetes API server.
 	Path = "/mutate-pods"
-	// modeConfigMap names the ConfigMap whose exportMode field gates mutation.
-	modeConfigMap = "ces-exporter-webhook-config"
+	// ModeConfigMapName names the ConfigMap whose exportMode field gates mutation.
+	ModeConfigMapName = "ces-exporter-webhook-config"
+	// ExportModeDataKey identifies the ConfigMap entry that enables mutation when set to "true".
+	ExportModeDataKey = "exportMode"
 )
 
 // Config identifies the namespace, sidecar image, and ConfigMap key mounted
@@ -91,14 +93,14 @@ func (h *handler) mutate(ctx context.Context, req *admissionv1.AdmissionRequest)
 		req.SubResource != "" || req.Namespace != h.config.Namespace {
 		return nil, nil
 	}
-	mode, err := h.configMaps.Get(ctx, modeConfigMap, metav1.GetOptions{})
+	mode, err := h.configMaps.Get(ctx, ModeConfigMapName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read ConfigMap %q: %w", modeConfigMap, err)
+		return nil, fmt.Errorf("read ConfigMap %q: %w", ModeConfigMapName, err)
 	}
-	if mode.Data["exportMode"] != "true" {
+	if mode.Data[ExportModeDataKey] != "true" {
 		return nil, nil
 	}
 

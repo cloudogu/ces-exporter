@@ -2,228 +2,117 @@ package export
 
 import (
 	"bytes"
-	"context"
 	"fmt"
+	"log/slog"
+	"testing"
+
 	"github.com/adhocore/gronx/pkg/tasker"
-	"github.com/cloudogu/ces-exporter/core"
-	v2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"log/slog"
-	"os"
-	"testing"
-	"time"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+// TestInvalidCron verifies that Run rejects a malformed schedule.
 func TestInvalidCron(t *testing.T) {
 	t.Run("cron expression is invalid", func(t *testing.T) {
 		expr := "invalid"
-		cronjob := NewCronJob(expr, nil, "ecosystem", true)
+		cronjob := NewCronJob(expr, nil, "ecosystem", true, nil)
 
 		err := cronjob.Run()
 		require.Contains(t, err.Error(), "configured exporter cron expression 'invalid' is invalid")
 	})
 }
 
+// TestCallCronJob verifies webhook export mode activation for one run.
 func TestCallCronJob(t *testing.T) {
-	t.Run("call cronjob without dogus", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{},
-		}, nil)
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", true)
+	const configMapName = "ces-exporter-webhook-config"
+	const namespace = "ecosystem"
 
-		_, _ = cronjob.callCronJob(context.Background())
-		require.Contains(t, buf.String(), "start export mode cronjob due to timetable")
+	t.Run("create the missing webhook ConfigMap", func(t *testing.T) {
+		ctx := t.Context()
+		configMaps := newMockConfigMaps(t)
+		created := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: configMapName, Namespace: namespace},
+			Data:       map[string]string{"exportMode": "true"},
+		}
+		get := configMaps.EXPECT().Get(ctx, configMapName, metav1.GetOptions{}).
+			Return(nil, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, configMapName)).Once()
+		create := configMaps.EXPECT().Create(ctx, created, metav1.CreateOptions{}).Return(created, nil).Once()
+		mock.InOrder(get, create)
+
+		cronjob := NewCronJob("* * * * *", configMaps, namespace, true, nil)
+		code, err := cronjob.callCronJob(ctx)
+		require.NoError(t, err)
+		require.Zero(t, code)
 	})
-	t.Run("call cronjob with dogus in export mode", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: true,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-				},
-			},
-		}, nil)
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", true)
 
-		_, _ = cronjob.callCronJob(context.Background())
+	t.Run("enable the existing webhook ConfigMap and preserve other entries", func(t *testing.T) {
+		ctx := t.Context()
+		configMaps := newMockConfigMaps(t)
+		existing := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: configMapName, Namespace: namespace, ResourceVersion: "1"},
+			Data:       map[string]string{"exportMode": "false", "other": "keep"},
+		}
+		updated := existing.DeepCopy()
+		updated.Data["exportMode"] = "true"
+		get := configMaps.EXPECT().Get(ctx, configMapName, metav1.GetOptions{}).Return(existing, nil).Once()
+		update := configMaps.EXPECT().Update(ctx, updated, metav1.UpdateOptions{}).Return(updated, nil).Once()
+		mock.InOrder(get, update)
 
-		require.Contains(t, buf.String(), "start export mode cronjob due to timetable")
-		require.NotContains(t, buf.String(), "Activate export mode for dogu")
+		cronjob := NewCronJob("* * * * *", configMaps, namespace, true, nil)
+		code, err := cronjob.callCronJob(ctx)
+		require.NoError(t, err)
+		require.Zero(t, code)
 	})
-	t.Run("call cronjob with dogus not in export mode", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: false,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-				},
-			},
-		}, nil)
-		// no error
-		doguClient.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
 
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", true)
+	t.Run("log a ConfigMap read failure without failing the schedule", func(t *testing.T) {
+		var logs bytes.Buffer
+		previousLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-		_, _ = cronjob.callCronJob(context.Background())
-		require.Contains(t, buf.String(), "start export mode cronjob due to timetable")
-		require.Contains(t, buf.String(), "Activate export mode for dogu 'test_A'")
-		require.NotContains(t, buf.String(), "Activate export mode for dogu 'test_B'")
-	})
-	t.Run("call cronjob with error on updating dogu", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: false,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-				},
-			},
-		}, nil)
-		// no error
-		doguClient.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
+		ctx := t.Context()
+		configMaps := newMockConfigMaps(t)
+		configMaps.EXPECT().Get(ctx, "ces-exporter-webhook-config", metav1.GetOptions{}).
+			Return(nil, fmt.Errorf("test ConfigMap read error"))
+		cronjob := NewCronJob("* * * * *", configMaps, namespace, true, nil)
 
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", true)
-
-		_, _ = cronjob.callCronJob(context.Background())
-		require.Contains(t, buf.String(), "start export mode cronjob due to timetable")
-		require.Contains(t, buf.String(), "Activate export mode for dogu 'test_A'")
-		require.NotContains(t, buf.String(), "Activate export mode for dogu 'test_B'")
-		require.Contains(t, buf.String(), "Error while activating export mode\" err=testerror")
+		code, err := cronjob.callCronJob(ctx)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Contains(t, logs.String(), "Error while enabling webhook export mode")
+		require.Contains(t, logs.String(), "test ConfigMap read error")
 	})
 }
 
+// TestRunCronJob verifies that Run registers the configured schedule and that
+// the scheduled task can leave an already enabled ConfigMap in place.
 func TestRunCronJob(t *testing.T) {
-	t.Run("start tasker within one minute", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: false,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-				},
-			},
-		}, nil)
+	const expr = "* * * * *"
+	const namespace = "ecosystem"
+	ctx := t.Context()
+	configMaps := newMockConfigMaps(t)
+	configMaps.EXPECT().Get(ctx, "ces-exporter-webhook-config", metav1.GetOptions{}).
+		Return(&corev1.ConfigMap{Data: map[string]string{"exportMode": "true"}}, nil).Once()
 
-		doguClient.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
+	cronjob := NewCronJob(expr, configMaps, namespace, true, nil)
+	mockTasker := newMockTaskRunner(t)
+	var scheduledTask tasker.TaskFunc
+	mockTasker.EXPECT().Task(expr, mock.Anything).Run(func(_ string, task tasker.TaskFunc, _ ...bool) {
+		scheduledTask = task
+	}).Return(nil).Once()
+	mockTasker.EXPECT().Run().Run(func() {
+		require.NotNil(t, scheduledTask)
+		code, err := scheduledTask(ctx)
+		require.NoError(t, err)
+		require.Zero(t, code)
+	}).Once()
+	cronjob.newTasker = func(tasker.Option) taskRunner {
+		return mockTasker
+	}
 
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", true)
-		mockTasker := newMockTaskRunner(t)
-		mockTasker.EXPECT().Task("* * * * *", mock.Anything).Return(nil)
-		mockTasker.EXPECT().Running().Return(true)
-		mockTasker.EXPECT().Run().Run(func() {
-			_, err := cronjob.callCronJob(context.Background())
-			require.NoError(t, err)
-		})
-		mockTasker.EXPECT().Stop()
-		cronjob.newTasker = func(opt tasker.Option) taskRunner {
-			return mockTasker
-		}
-
-		// set os env so ReadConfigFromEnv runs without errors
-		_ = os.Setenv(core.CronJobVerboseEnv, "true")
-		_ = os.Setenv(core.NamespaceEnv, "anything")
-		_ = os.Setenv(core.ApiKeyEnv, "key")
-
-		go func() {
-			_ = cronjob.Run()
-		}()
-
-		time.Sleep(100 * time.Millisecond)
-
-		require.Contains(t, buf.String(), "Activate export mode for dogu 'test_A'")
-		cronjob.Stop()
-	})
-
-	t.Run("start tasker and fail on first execute", func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewTextHandler(&buf, nil))
-		slog.SetDefault(logger)
-		expr := "* * * * *"
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-
-		cronjob := NewCronJob(expr, doguClient, "ecosystem", false)
-		mockTasker := newMockTaskRunner(t)
-		mockTasker.EXPECT().Task("* * * * *", mock.Anything).Return(nil)
-		mockTasker.EXPECT().Running().Return(true)
-		mockTasker.EXPECT().Run().Run(func() {
-			_, err := cronjob.callCronJob(context.Background())
-			require.NoError(t, err)
-		})
-		mockTasker.EXPECT().Stop()
-		cronjob.newTasker = func(opt tasker.Option) taskRunner {
-			return mockTasker
-		}
-
-		// set os env so ReadConfigFromEnv runs without errors
-		_ = os.Setenv(core.CronJobVerboseEnv, "true")
-		_ = os.Setenv(core.NamespaceEnv, "anything")
-		_ = os.Setenv(core.ApiKeyEnv, "key")
-
-		go func() {
-			_ = cronjob.Run()
-		}()
-
-		time.Sleep(100 * time.Millisecond)
-
-		require.NotContains(t, buf.String(), "Activate export mode for dogu 'test_A'")
-		require.Contains(t, buf.String(), "Error while getting dogu list")
-		cronjob.Stop()
-	})
+	require.NoError(t, cronjob.Run())
 }

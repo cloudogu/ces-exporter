@@ -86,7 +86,7 @@ func TestAdmissionExportMode(t *testing.T) {
 
 	require.Empty(t, admit(t, handler, &request).Patch)
 	mode, err := configMaps.Create(t.Context(), &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: modeConfigMap, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: ModeConfigMapName, Namespace: namespace},
 		Data:       map[string]string{"exportMode": "false"},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)

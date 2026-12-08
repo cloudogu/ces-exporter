@@ -8,6 +8,10 @@ Im Helm-Chart ist der Webhook standardmäßig aktiviert (`webhook.enabled: true`
 
 Für die Injektion muss außerdem im selben Namespace die ConfigMap `ces-exporter-webhook-config` mit `data.exportMode: "true"` vorhanden sein. Der Handler liest die ConfigMap bei jeder passenden Anfrage. Änderungen am Exportmodus wirken sich auf nachfolgende Pod-Erstellungen aus. Fehlt die ConfigMap oder hat `exportMode` einen anderen Wert, lässt der Webhook den Pod ohne Patch zu. [Handler](../../internal/exportwebhook/handler.go)
 
+Der über `env.exportCron` konfigurierte Multinode-Cron-Job setzt `data.exportMode` auf `"true"`. Fehlt die ConfigMap, legt er sie an. Bei aktiviertem Webhook ermittelt er danach über die Discovery die Pods, die ausgewählte PVCs verwenden, und ersetzt sie einzeln. Vor dem Löschen des nächsten Pods wartet er bis zu zehn Minuten darauf, dass der Ersatz-Pod vom selben Controller erzeugt wurde, den Sidecar enthält und `Ready` ist. Pods mit bereits injiziertem Sidecar werden übersprungen, sobald sie bereit sind. Ein Fehler oder eine Zeitüberschreitung beendet den Lauf und erscheint im Exporter-Log. [Cron-Job](../../export/cronjob.go) · [Pod-Ersetzung](../../export/pod_restart.go)
+
+Ist ein Workload mit einem ausgewählten PVC auf null Replikate skaliert, bleibt er gestoppt. Der Cron-Job protokolliert Workload und PVC als Fehler und beendet den Lauf vor der ersten Pod-Ersetzung. [Pod-Ersetzung](../../export/pod_restart.go)
+
 ## Ablauf der Sidecar-Injektion
 
 1. Der Handler übergibt den Pod aus der Admission-Anfrage an `ResolvePod`. Die Discovery ermittelt anhand der Pod-Spezifikation und des zugehörigen Workloads, welche PVCs für die Migration ausgewählt sind. Sie kann den Pod schon vor dem Speichern durch Kubernetes auswerten. Ergibt die Abfrage keine passenden Volumes, entfällt die Injektion. [Discovery](discovery_de.md) · [Handler](../../internal/exportwebhook/handler.go)

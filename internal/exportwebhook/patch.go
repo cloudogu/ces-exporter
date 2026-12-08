@@ -27,6 +27,20 @@ type patchOperation struct {
 	Value any    `json:"value"`
 }
 
+// HasInjectedSidecar reports whether the Pod carries both the webhook's marker
+// and its export container. The Pod must be non-nil.
+func HasInjectedSidecar(pod *corev1.Pod) bool {
+	if pod.Annotations[injectedAnnotation] != "true" {
+		return false
+	}
+	for _, container := range pod.Spec.Containers {
+		if container.Name == sidecarName {
+			return true
+		}
+	}
+	return false
+}
+
 // injectionPatch encodes the sidecar, key volume, and marker additions. The
 // selected volumes must refer to the supplied Pod. A previously injected
 // sidecar yields no patch. Reserved name collisions and encoding errors fail.
