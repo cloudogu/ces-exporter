@@ -4,21 +4,27 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/cloudogu/ces-exporter/configuration"
 	"github.com/cloudogu/ces-exporter/core"
+	"github.com/cloudogu/ces-exporter/discovery"
 	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/ces-exporter/maintenance"
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
 	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
+	ecoSystemV3 "github.com/cloudogu/k8s-dogu-lib/v3/client"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
 	"k8s.io/client-go/kubernetes"
+	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	rclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// multinodeControllerProvider holds the clients, optional admission server,
+// and its Pod replacement operation for a Multinode exporter.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
 	doguClient      ecosystemDogusClient
@@ -26,8 +32,13 @@ type multinodeControllerProvider struct {
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
 	rtclient        rclient.Client
+	exportWebhook   *http.Server
+	podRestarter    *export.PodRestarter
 }
 
+// newMultinodeControllerProvider creates the cluster clients for the existing
+// controllers and shares one Discovery between the optional webhook and Pod
+// restarter. Setup errors abort startup.
 func newMultinodeControllerProvider(config core.Configuration) (*multinodeControllerProvider, error) {
 	clusterConfig, err := ctrl.GetConfig()
 	if err != nil {
@@ -55,6 +66,20 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
 	}
+	var webhook *http.Server
+	var podRestarter *export.PodRestarter
+	if config.ExportWebhook.CertDir != "" {
+		migrationDogus, err := ecoSystemV3.NewForConfig(clusterConfig)
+		if err != nil {
+			return nil, fmt.Errorf("create migration Discovery Dogu client: %w", err)
+		}
+		discover := discovery.New(cl, migrationDogus, componentClient)
+		webhook, err = newExportWebhook(config, cl, discover)
+		if err != nil {
+			return nil, err
+		}
+		podRestarter = export.NewPodRestarter(config.Namespace, discover, cl.CoreV1().Pods(config.Namespace))
+	}
 
 	return &multinodeControllerProvider{
 		componentClient: componentClient,
@@ -63,9 +88,13 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		config:          &config,
 		bclient:         bclient,
 		rtclient:        rtclient,
+		exportWebhook:   webhook,
+		podRestarter:    podRestarter,
 	}, nil
 }
 
+// createControllers builds the Multinode API controllers and starts the
+// configured export schedule with a ConfigMap client scoped to the exporter namespace.
 func (m *multinodeControllerProvider) createControllers(_ context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller) {
 	configMaps := m.client.CoreV1().ConfigMaps(m.config.Namespace)
 	secrets := m.client.CoreV1().Secrets(m.config.Namespace)
@@ -88,7 +117,7 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	exportModeController := export.NewController(exportModeProvider)
 
 	// start cron job for setting export mode. See env variable "EXPORT_CRON" for timetable
-	go m.startCronJob(dogus)
+	go m.startCronJob(configMaps)
 
 	configurationProvider := configuration.NewMultinodeConfigurationProvider(
 		m.config.Namespace,
@@ -108,12 +137,13 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	return systemInfoController, configController, maintenanceModeController, exportModeController
 }
 
-// startCronJob starts an asynchronous task - it can not return anything but will log error if the job fails
-func (m *multinodeControllerProvider) startCronJob(dogus ecoSystemV2.DoguInterface) {
+// startCronJob runs the configured export schedule with the namespaced ConfigMap
+// client and optional Pod restarter. It logs any scheduling error.
+func (m *multinodeControllerProvider) startCronJob(configMaps corev1.ConfigMapInterface) {
 	if m.config.CronExp == "" {
 		return
 	}
-	cj := export.NewCronJob(m.config.CronExp, dogus, m.config.Namespace, m.config.VerboseCron)
+	cj := export.NewCronJob(m.config.CronExp, configMaps, m.config.Namespace, m.config.VerboseCron, m.podRestarter)
 	err := cj.Run()
 
 	if err != nil {
