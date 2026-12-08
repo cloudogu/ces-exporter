@@ -84,10 +84,6 @@ func exporterSidecar(config Config, volumes []discovery.PodVolume) corev1.Contai
 	}
 	container := corev1.Container{
 		Name: sidecarName, Image: config.SidecarImage, ImagePullPolicy: corev1.PullIfNotPresent, VolumeMounts: mounts,
-		ReadinessProbe: &corev1.Probe{
-			ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"nc", "-z", "127.0.0.1", "22"}}},
-			PeriodSeconds: 2, TimeoutSeconds: 1,
-		},
 		SecurityContext: &corev1.SecurityContext{
 			RunAsUser: ptr.To(int64(0)), RunAsNonRoot: ptr.To(false),
 			Capabilities: &corev1.Capabilities{
