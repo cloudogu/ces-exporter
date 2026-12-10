@@ -22,39 +22,32 @@ type query struct {
 	claims     map[string]*Claim
 	pvcs       map[string]*corev1.PersistentVolumeClaim
 	pvcsListed bool
-	releases   map[string]releaseManifest
+	workloads  map[ResourceRef]workload
+	workOwners map[ResourceRef]Owner
+
+	v2Owners    []ownerCandidate
+	v2Workloads map[Owner][]workload
 }
 
 // newQuery creates empty caches and claim state for a discovery in namespace.
 func (r *reader) newQuery(namespace string) *query {
 	return &query{
-		reader:    r,
-		namespace: namespace,
-		claims:    map[string]*Claim{},
-		pvcs:      map[string]*corev1.PersistentVolumeClaim{},
-		releases:  map[string]releaseManifest{},
+		reader:     r,
+		namespace:  namespace,
+		claims:     map[string]*Claim{},
+		pvcs:       map[string]*corev1.PersistentVolumeClaim{},
+		workloads:  map[ResourceRef]workload{},
+		workOwners: map[ResourceRef]Owner{},
 	}
 }
 
-// collect resolves a workload's owner before following its claim references.
-// For V2 it checks the data PVC named by the owner CR. When pod is set,
-// collection is limited to claims that pod uses. It uses ctx for API reads
-// and returns read and validation failures.
-func (q *query) collect(ctx context.Context, work workload, owners []ownerCandidate, pod *corev1.Pod) error {
+// collectWorkloadClaims follows current workload references for V2 and Components.
+func (q *query) collectWorkloadClaims(ctx context.Context, owner ownerCandidate, work workload, pod *corev1.Pod, podClaims map[string]bool) error {
 	if len(work.claimTemplates) == 0 && !hasClaimVolumes(work.template.Spec.Volumes) {
 		return nil
 	}
-	owner, err := q.workloadOwner(ctx, work, owners)
-	if err != nil || owner == nil {
+	if err := q.recordWorkload(owner.Owner, work); err != nil {
 		return err
-	}
-	podClaims := map[string]bool{}
-	if pod != nil {
-		for _, volume := range pod.Spec.Volumes {
-			if claim := volume.PersistentVolumeClaim; claim != nil {
-				podClaims[claim.ClaimName] = true
-			}
-		}
 	}
 	referenced := map[string]bool{}
 	// Use the current workload template as the source of truth. A pod from
@@ -70,7 +63,7 @@ func (q *query) collect(ctx context.Context, work workload, owners []ownerCandid
 			continue
 		}
 		referenced[claim.ClaimName] = true
-		if err := q.collectExplicitClaim(ctx, *owner, work, claim.ClaimName); err != nil {
+		if err := q.collectExplicitClaim(ctx, owner, work, claim.ClaimName); err != nil {
 			return err
 		}
 	}
@@ -78,67 +71,33 @@ func (q *query) collect(ctx context.Context, work workload, owners []ownerCandid
 		return nil
 	}
 	for _, template := range work.claimTemplates {
-		if err := q.collectTemplateClaims(ctx, *owner, work, template, pod, podClaims); err != nil {
+		if err := q.collectTemplateClaims(ctx, owner, work, template, pod, podClaims); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// workloadOwner returns the unique owner among the selected candidates or nil
-// if none matches. It uses ctx for Helm reads and propagates lookup errors.
-// Ambiguous matches return ErrConflictingOwnership.
-func (q *query) workloadOwner(ctx context.Context, work workload, owners []ownerCandidate) (*ownerCandidate, error) {
-	var owner *ownerCandidate
-	for i := range owners {
-		candidate := &owners[i]
-		var matches bool
-		var err error
-		switch candidate.Category {
-		case DoguV2:
-			matches = candidate.ownsV2Workload(work)
-		case DoguV3:
-			matches = candidate.ownsV3Workload(work)
-		case Component:
-			matches, err = q.ownsComponentWorkload(ctx, *candidate, work)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if matches {
-			if owner != nil {
-				return nil, fmt.Errorf("%w: %s %q matches %s %q and %s %q",
-					ErrConflictingOwnership, work.ref.Kind, work.ref.Name, owner.Category, owner.Name, candidate.Category, candidate.Name)
-			}
-			owner = candidate
-		}
+func (q *query) recordWorkload(owner Owner, work workload) error {
+	if previous, ok := q.workOwners[work.ref]; ok && previous != owner {
+		return fmt.Errorf("%w: %s %q matches %s %q and %s %q",
+			ErrConflictingOwnership, work.ref.Kind, work.ref.Name, previous.Category, previous.Name, owner.Category, owner.Name)
 	}
-	return owner, nil
+	q.workOwners[work.ref] = owner
+	q.workloads[work.ref] = work
+	return nil
 }
 
 // collectExplicitClaim validates a workload PVC reference against its owner's
 // category rules. A V2 caller must supply the PVC named by the Dogu CR.
-// It uses ctx to read PVCs and Helm releases, and returns errors for missing
-// expected claims, failed reads, and failed validation.
+// It returns errors for missing expected claims, failed reads, and failed validation.
 func (q *query) collectExplicitClaim(ctx context.Context, owner ownerCandidate, work workload, name string) error {
-	var declaredBackupScope bool
-	if owner.Category != DoguV2 {
-		// A mount can point to an existingClaim. Require a release declaration
-		// before treating the reference as an expected migration claim.
-		marked, declared, err := q.releaseClaim(ctx, work, name)
-		if err != nil || !declared {
-			return err
-		}
-		declaredBackupScope = marked
-	}
 	pvc, err := q.getPVC(ctx, name)
 	if err != nil {
 		return fmt.Errorf("%s %q volume references PVC %q: %w", work.ref.Kind, work.ref.Name, name, err)
 	}
 	if pvc == nil {
-		// In the absence of a component PVC, the manifest provides the
-		// evidence that the claim is expected to be in migration scope.
-		if owner.Category == Component && !declaredBackupScope {
+		if owner.Category == Component {
 			return nil
 		}
 		return missingClaim(owner, work, name)
@@ -152,7 +111,7 @@ func missingClaim(owner ownerCandidate, work workload, name string) error {
 		ErrMissingClaim, work.ref.Kind, work.ref.Name, name, owner.Category, owner.Name)
 }
 
-// collectTemplateClaims resolves a V3 or Component StatefulSet claim template
+// collectTemplateClaims resolves a Component StatefulSet claim template
 // to existing ordinal-specific PVCs and checks the expected replica range.
 // A pod query checks only the ordinal and claim referenced by that pod.
 // It uses ctx for PVC reads and returns errors for missing expected claims,
@@ -169,7 +128,7 @@ func (q *query) collectTemplateClaims(ctx context.Context, owner ownerCandidate,
 			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 		}
 		if pvc == nil {
-			if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
+			if _, marked := template.Labels[backupScopeLabel]; !marked {
 				return nil
 			}
 			return missingClaim(owner, work, name)
@@ -199,7 +158,7 @@ func (q *query) collectTemplateClaims(ctx context.Context, owner ownerCandidate,
 	}
 	// An absent component PVC is in scope only if its template declares
 	// the migration marker.
-	if _, marked := template.Labels[backupScopeLabel]; owner.Category == Component && !marked {
+	if _, marked := template.Labels[backupScopeLabel]; !marked {
 		return nil
 	}
 	if replicasFound == int64(work.replicas) {
@@ -290,31 +249,23 @@ func (o ownerCandidate) validateClaimLabels(pvc *corev1.PersistentVolumeClaim) e
 // A V2 caller must have matched the PVC name to the Dogu CR. It records
 // qualifying workload references and returns ownership or block-mode errors.
 func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.PersistentVolumeClaim, ordinal *int32) error {
-	var selected bool
-	var err error
-	switch owner.Category {
-	case DoguV2:
-		selected, err = true, owner.validateClaimLabels(pvc)
-	case DoguV3:
-		selected, err = owner.selectV3Claim(pvc)
-	case Component:
-		selected, err = owner.selectComponentClaim(pvc)
-	}
-	if err != nil || !selected {
-		return err
-	}
-	if ordinal == nil && owner.Category != DoguV2 {
-		// Check the selected standalone claim against the release. Generated
-		// claims have StatefulSet template provenance instead.
-		expectedRelease := work.meta.Annotations[helmReleaseName]
-		actualRelease := pvc.Annotations[helmReleaseName]
-		actualNamespace := pvc.Annotations[helmReleaseNamespace]
-		if (actualRelease != "" && actualRelease != expectedRelease) || (actualNamespace != "" && actualNamespace != q.namespace) {
-			return fmt.Errorf("%w: PVC %q is declared by release %s/%s but has release annotations %s/%s",
-				ErrConflictingOwnership, pvc.Name, q.namespace, expectedRelease, actualNamespace, actualRelease)
+	if owner.Category == Component {
+		if _, marked := pvc.Labels[backupScopeLabel]; !marked {
+			return nil
 		}
 	}
+	if err := owner.validateClaimLabels(pvc); err != nil {
+		return err
+	}
 	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
+	claim, err := q.inventoryClaim(key, pvc)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", work.ref.Kind, work.ref.Name, err)
+	}
+	return claim.addWorkload(work, pvc, ordinal)
+}
+
+func (claim *Claim) addWorkload(work workload, pvc *corev1.PersistentVolumeClaim, ordinal *int32) error {
 	if ordinal != nil {
 		// Name matching finds retained StatefulSet claims. If Kubernetes also
 		// recorded the owning StatefulSet, its identity must agree.
@@ -324,10 +275,6 @@ func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.Persis
 					ErrConflictingOwnership, pvc.Name, work.ref.Name, ref.Name, ref.UID)
 			}
 		}
-	}
-	claim, err := q.inventoryClaim(key, pvc)
-	if err != nil {
-		return fmt.Errorf("%s %q: %w", work.ref.Kind, work.ref.Name, err)
 	}
 	for i := range claim.Workloads {
 		if claim.Workloads[i].Workload == work.ref {

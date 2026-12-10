@@ -1,6 +1,11 @@
 package discovery
 
-// ClaimsOf returns the claims of one owner.
+import (
+	"slices"
+	"strings"
+)
+
+// ClaimsOf returns the claims of one owner, ordered by PVC name.
 func (i Inventory) ClaimsOf(owner Owner) []Claim {
 	var claims []Claim
 	for _, claim := range i.Claims {
@@ -8,5 +13,8 @@ func (i Inventory) ClaimsOf(owner Owner) []Claim {
 			claims = append(claims, claim)
 		}
 	}
+	slices.SortFunc(claims, func(a, b Claim) int {
+		return strings.Compare(a.PVCName, b.PVCName)
+	})
 	return claims
 }

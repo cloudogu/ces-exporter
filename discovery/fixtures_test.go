@@ -1,11 +1,7 @@
 package discovery
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"strconv"
 	"testing"
 
@@ -164,36 +160,12 @@ func fixtureReplicaSet(meta metav1.ObjectMeta, volumes ...corev1.Volume) *appsv1
 	return &appsv1.ReplicaSet{ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Template: fixtureTemplate(volumes...)}}
 }
 
-// fixtureReleaseAnnotations returns Helm metadata for a release in the fixture namespace.
-func fixtureReleaseAnnotations(release string) map[string]string {
-	return map[string]string{helmReleaseName: release, helmReleaseNamespace: fixtureNamespace}
-}
-
-// fixtureHelmSecret encodes a release in the same format as Helm Secret storage.
-// Revision, stored status, namespace and manifest can be varied independently.
-func fixtureHelmSecret(t *testing.T, name, namespace string, revision int, status, manifest string) *corev1.Secret {
-	t.Helper()
-	secret := &corev1.Secret{
-		ObjectMeta: fixtureMeta("sh.helm.release.v1." + name + ".v" + strconv.Itoa(revision)),
-		Type:       helmSecretType,
+func fixtureVolumeStatus(claim, kind, workload string) doguv3.VolumeStatus {
+	return doguv3.VolumeStatus{
+		ClaimName: claim,
+		State:     doguv3.VolumeStatusStateResizeFailed,
+		MountedBy: []corev1.TypedLocalObjectReference{
+			{APIGroup: ptr.To(appsv1.GroupName), Kind: kind, Name: workload},
+		},
 	}
-	secret.Labels = map[string]string{"owner": "helm", "name": name, "status": "deployed", "version": strconv.Itoa(revision)}
-	payload := map[string]any{"name": name, "namespace": namespace, "info": map[string]string{"status": status}, "manifest": manifest}
-	data, err := json.Marshal(payload)
-	require.NoError(t, err)
-	secret.Data = map[string][]byte{"release": fixtureHelmPayload(t, data)}
-	return secret
-}
-
-// fixtureHelmPayload compresses arbitrary release bytes so tests can model bad JSON
-// independently of the compression and base64 layers.
-func fixtureHelmPayload(t *testing.T, data []byte) []byte {
-	t.Helper()
-	// Secret.Data already represents the outer Kubernetes decoding. Encode only Helm's inner payload here.
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	_, err := writer.Write(data)
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-	return []byte(base64.StdEncoding.EncodeToString(compressed.Bytes()))
 }

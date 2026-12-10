@@ -6,7 +6,7 @@ In Kubernetes verweist ein Pod über einen PersistentVolumeClaim (PVC) auf seine
 
 ## Wie das Inventar entsteht
 
-Für V3-Dogus und Komponenten folgt die Discovery der Kette **Dogu oder Komponente → Workload → PVC**. Ein Workload wie ein Deployment oder StatefulSet beschreibt, welche Pods laufen sollen und welche PVCs sie verwenden. Die Discovery liest diese Beschreibung und findet vorhandene PVCs auch dann, wenn der Workload auf null Pods skaliert ist. Bei V2 liest sie den Daten-PVC direkt anhand des Namens der Dogu-CR.
+Die Discovery beginnt bei den Dogu- und Component-CRs. Je nach Kategorie liest sie den PVC direkt, nutzt den Volume-Status oder folgt den PVC-Referenzen der zugeordneten Workloads.
 
 ### Dogu V2
 
@@ -16,15 +16,13 @@ Der Daten-PVC muss denselben Namen wie die Dogu-CR (`metadata.name`) haben. Er e
 
 ### Dogu V3
 
-Hier beginnt die Suche bei einer Dogu-CR mit `spec.doguApiVersion: v3`. Das Label `k8s.cloudogu.com/dogu.name` am Workload verweist auf den Namen der CR oder den Kurznamen aus `spec.name`. Wenn beispielsweise das Anwendungs-StatefulSet und das PostgreSQL-StatefulSet von Nexus denselben Dogu referenzieren, gehören beide im Inventar zu derselben Dogu-CR.
-
-Für einen explizit referenzierten PVC muss das Manifest der neuesten Helm-Revision mit Status `deployed` sowohl den Workload als auch den PVC deklarieren. Die Discovery findet die Revision über die Helm-Annotationen des Workloads. Bei einem StatefulSet belegt die PVC-Vorlage die Herkunft der Claims für die einzelnen Replikate. Das Inventar enthält auch vorhandene Claims früherer Replikate außerhalb des aktuell gewünschten Bereichs.
+Für eine Dogu-CR mit `spec.doguApiVersion: v3` bestimmt `status.volumeStatus` die Zuordnung. `claimName` nennt den PVC und `mountedBy` nennt die zugehörigen Deployments oder StatefulSets. Das Feld `state` spielt für die Auswahl keine Rolle. Ein PVC kann auch ohne Workload im Inventar stehen.
 
 ### Komponenten
 
-Das Label `k8s.cloudogu.com/stateful-component: "true"` am Component-Objekt gibt die Komponente für die Migration frei. Die Discovery ordnet einen Workload anhand seines Labels `k8s.cloudogu.com/component.name` zu. Alternativ belegt das Helm-Release die Zuordnung, wenn sein Name dem `spec.name` der Komponente entspricht und sein Manifest den Workload enthält.
+Das Label `k8s.cloudogu.com/stateful-component: "true"` am Component-Objekt gibt die Komponente für die Migration frei. Ein Kubernetes-Label-Selektor findet die zugehörigen Deployments und StatefulSets über `k8s.cloudogu.com/component.name`. Der Labelwert entspricht `spec.name` oder `metadata.name` der Komponente.
 
-Für explizite PVC-Referenzen und StatefulSet-PVC-Vorlagen gelten dieselben Herkunftsregeln wie bei V3-Dogus. Der vorhandene PVC muss zusätzlich das Label `k8s.cloudogu.com/backup-scope` tragen. Fehlt der PVC, zeigt das Label im Helm-Manifest oder in der PVC-Vorlage an, ob er für die Migration erwartet wird. So kann die Discovery zum Beispiel das LDAP-Volume von LOP-IdP auch dann zuordnen, wenn auf dem PVC selbst der Komponentenname fehlt.
+Die Discovery folgt den PVC-Referenzen in der Pod-Vorlage und den Claim-Templates von StatefulSets. Ein vorhandener PVC muss das Label `k8s.cloudogu.com/backup-scope` tragen. Fehlt ein explizit referenzierter PVC, lässt sich sein Label nicht prüfen und er wird übersprungen. Bei einem markierten Claim-Template führt ein fehlender PVC für ein gewünschtes Replikat zu einem Fehler. Vorhandene markierte PVCs früherer Replikate bleiben im Inventar.
 
 ## Namespace- und Pod-Abfrage
 
@@ -38,19 +36,15 @@ Fehlt ein erwarteter PVC, ist die Zuordnung widersprüchlich oder schlägt ein e
 
 #### Inventar für einen Namespace
 
-1. **Abfrage eingrenzen und Eigentümer lesen.** `Inventory` prüft den Namespace und die Kategorien. Ohne Kategorie berücksichtigt die Discovery V2-Dogus, V3-Dogus und Components. Sie liest nur die für die Auswahl nötigen Dogu- und Component-CRs. Bei Components prüft sie zusätzlich, ob `spec.deployNamespace` leer ist oder dem abgefragten Namespace entspricht. Als Eigentümername verwendet sie immer `metadata.name` der CR. Der Dogu-Kurzname und der Helm-Release-Name einer Komponente können beim Zuordnen als weitere Namen dienen.
-2. **V2-Daten-PVCs direkt abrufen.** Für jeden V2-Dogu fragt die Discovery den PVC mit dem Namen der CR per `Get` ab. Fehlt er, bleibt der Dogu zunächst ohne PVC im Inventar. Erst wenn ein zugeordneter unterstützter Workload diesen Daten-PVC ausdrücklich referenziert, gilt er als erwartet und sein Fehlen als Fehler.
-3. **Deployments und StatefulSets zuordnen.** Sobald es mindestens einen Eigentümer gibt, listet die Discovery die Deployments und StatefulSets im Namespace. Sie untersucht deren aktuelle Pod-Vorlagen und bei StatefulSets zusätzlich die `volumeClaimTemplates`. V2-Workloads lassen sich über das Label `dogu.name` am Workload oder seiner Pod-Vorlage oder über eine Referenz auf eine V2-Dogu-CR zuordnen. Für V3-Dogus und Components gelten die oben beschriebenen Label- und Helm-Regeln. Ein Workload ohne passenden Eigentümer wird übersprungen. Mehrere passende Eigentümer führen zu `ErrConflictingOwnership`.
-4. **PVCs aus Referenzen und Vorlagen ermitteln.** Explizite Mounts stehen in `spec.template.spec.volumes` und nennen den PVC in `persistentVolumeClaim.claimName`. Bei V2 zählt nur der Daten-PVC. Bei V3 und Components zählt ein expliziter Mount nur, wenn der Workload per Annotation auf ein Helm-Release im selben Namespace verweist und dessen Manifest sowohl den Workload als auch den PVC enthält. Die Discovery liest dafür die passende Revision aus einem Secret. Für `volumeClaimTemplates` listet sie die PVCs einmal pro Abfrage und sucht nach Namen der Form `<vorlage>-<statefulset>-<ordinal>`. Erneute Zugriffe auf bereits geladene PVCs oder Helm-Manifeste bedient sie aus dem Speicher der laufenden Abfrage.
-5. **PVCs prüfen und zusammenführen.** Die Discovery prüft vorhandene Eigentümerlabels, gegebenenfalls Helm-Annotationen und bei PVCs aus Vorlagen vorhandene StatefulSet-Referenzen einschließlich der UID. Bei Components setzt die Auswahl das Label `k8s.cloudogu.com/backup-scope` am vorhandenen PVC voraus. Erwartete fehlende PVCs, widersprüchliche Zuordnungen oder ausgewählte PVCs mit `volumeMode: Block` führen zu einem Fehler. Ein PVC hat einen Schlüssel aus Eigentümertyp, CR-Name und PVC-Name. Der Eintrag sammelt die zugehörigen Workloads mit gewünschter Replikazahl und bei PVCs aus Vorlagen mit der Replikanummer.
-6. **Beobachtete Pods ergänzen.** Hat mindestens ein ausgewählter PVC einen erfassten Workload, listet die Discovery die Pods im Namespace. Sie verknüpft einen Pod mit dem PVC-Eintrag, wenn der Pod den PVC tatsächlich referenziert und seine Controller-Referenz zur UID des erfassten Workloads führt. Die fertige PVC-Liste ist nach PVC-Namen sortiert.
-
-Beispiel für ein StatefulSet `db` mit der Vorlage `data`, Startordinal `2` und zwei gewünschten Replikaten. Der erwartete Bereich umfasst `data-db-2` und `data-db-3`. Ein vorhandener und passender `data-db-0` kann ebenfalls im Inventar stehen. Bei einem V3-Dogu führt ein fehlender `data-db-3` trotzdem zu `ErrMissingClaim`.
+1. **Abfrage eingrenzen und Eigentümer lesen.** `Inventory` prüft den Namespace und die Kategorien. Ohne Kategorie berücksichtigt die Discovery V2-Dogus, V3-Dogus und Komponenten. Bei Komponenten prüft sie zusätzlich, ob `spec.deployNamespace` leer ist oder dem abgefragten Namespace entspricht.
+2. **Workloads und PVCs lesen.** Bei V2 ordnet die Discovery Workloads anhand des Labels `dogu.name` oder einer Referenz auf die Dogu-CR dem direkt gelesenen Daten-PVC zu. Bei V3 liest sie die in `volumeStatus` benannten Ressourcen. Bei Komponenten nutzt sie den Workload-Selektor und sucht für Claim-Templates nach PVC-Namen der Form `<vorlage>-<statefulset>-<ordinal>`.
+3. **PVCs prüfen und zusammenführen.** Die Discovery prüft vorhandene Eigentümerlabels und bei Claims aus Vorlagen die verfügbaren StatefulSet-Referenzen einschließlich der UID. Der PVC-Schlüssel besteht aus Eigentümertyp, CR-Name und PVC-Name. Der Eintrag sammelt die Workloads mit gewünschter Replikazahl und bei PVCs aus Vorlagen mit der Replikanummer.
+4. **Beobachtete Pods ergänzen.** Ein Pod wird zugeordnet, wenn er den PVC referenziert und seine Controller-Referenz zur UID des erfassten Workloads führt. Die fertige PVC-Liste ist nach PVC-Namen sortiert.
 
 #### Volumes für einen einzelnen Pod
 
 1. **Controller verfolgen.** `ResolvePod` beendet die Suche früh, wenn der Pod keine PVC-Volumes hat. Andernfalls folgt die Discovery seiner Controller-Referenz in `metadata.ownerReferences`. Ein StatefulSet wird direkt gelesen. Bei einem Deployment-Pod führt der Weg über das ReplicaSet zum Deployment. Bei jedem Schritt gleicht die Discovery die gespeicherte UID mit dem gefundenen Objekt ab, um Verwechslungen mit einem neu erstellten Controller gleichen Namens zu verhindern. Bei einem anderen Controller-Typ oder einem eigenständigen ReplicaSet bleibt die Auswahl leer.
-2. **Auswahl auf den Pod begrenzen.** Die Discovery ordnet den aktuellen Workload den ausgewählten Dogus oder Components zu und wendet dieselben PVC-Regeln an. Sie berücksichtigt dabei nur PVCs, die der Pod tatsächlich referenziert. Für `db-3` kommt aus der Vorlage `data` beispielsweise nur `data-db-3` infrage. Die anderen Ordinale des StatefulSets werden für diese Abfrage nicht geprüft.
+2. **Auswahl auf den Pod begrenzen.** Die Discovery berücksichtigt nur PVCs, die der Pod tatsächlich referenziert. Bei V3 muss der PVC in `volumeStatus` stehen und `mountedBy` den aktuellen Workload nennen. Bei einer Komponente mit StatefulSet prüft die Discovery aus der Claim-Vorlage nur den PVC für das Ordinal des Pods.
 3. **Volume-Namen ausgeben.** Für jeden ausgewählten PVC liefert die Discovery den zugehörigen Namen aus `pod.spec.volumes[].name`. Verweisen zwei Pod-Volumes auf denselben ausgewählten PVC, enthält das Ergebnis beide Volume-Namen in der Reihenfolge des Pods.
 
 ## Discovery direkt prüfen

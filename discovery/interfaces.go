@@ -27,8 +27,8 @@ var (
 // and an error.
 type Discovery interface {
 	// Inventory selects V2 data PVCs by Dogu CR name and associates available workloads.
-	// It follows Deployment and StatefulSet references for V3 and Components.
-	// It includes existing StatefulSet claims for inactive replicas.
+	// It reads V3 claims and workloads from Dogu volume status and follows labeled
+	// Component workloads, including claims from inactive StatefulSet replicas.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
 	// ResolvePod returns the selected claims that the pod actually references

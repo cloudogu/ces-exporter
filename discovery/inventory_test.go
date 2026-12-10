@@ -43,7 +43,11 @@ func TestInventoryMixedOwners(t *testing.T) {
 		fixtureVolume("data", "legacy-cr"), fixtureVolume("same-claim", "legacy-cr"), fixtureVolume("other", "unrelated"))
 	legacyWork.Spec.Template.Labels = map[string]string{doguv2.DoguLabelName: "legacy"}
 	modernWork := fixtureStatefulSet(fixtureMeta("modern-set"), 2, 1, *fixturePVC("home", nil), *fixturePVC("cache", nil))
-	modernWork.Labels = map[string]string{doguNameLabel: "modern"}
+	modern.Status.VolumeStatus = []doguv3.VolumeStatus{
+		fixtureVolumeStatus("cache-modern-set-2", statefulSetKind, modernWork.Name),
+		fixtureVolumeStatus("home-modern-set-0", statefulSetKind, modernWork.Name),
+		fixtureVolumeStatus("home-modern-set-2", statefulSetKind, modernWork.Name),
+	}
 	componentWork := fixtureStatefulSet(fixtureMeta("database-set"), 0, 0, *fixturePVC("data", nil))
 	// Component metadata uses the operator's component label, while the PVC only needs backup scope.
 	componentWork.Labels = map[string]string{componentv1.ComponentNameLabelKey: "database"}
@@ -190,7 +194,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 		f := newDiscoveryFixture(t, fixtureComponent("broken", "", "", true))
 		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, Component)
 
-		// An eligible Component needs a release name before claims can be attributed.
+		// An eligible Component needs spec.name for workload selection.
 		require.ErrorContains(t, err, "missing spec.name")
 		require.Zero(t, got)
 		require.Zero(t, f.doguListCalls)

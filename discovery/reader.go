@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	// doguNameLabel links modern CES workload and PVC metadata to a Dogu.
+	// doguNameLabel identifies the Dogu on a PVC.
 	doguNameLabel = doguv3api.DoguLabelName
 	// backupScopeLabel marks persistent component data for backup and migration.
 	backupScopeLabel = "k8s.cloudogu.com/backup-scope"
@@ -27,7 +27,7 @@ const (
 type Kubernetes interface {
 	// AppsV1 supplies access to Deployments, StatefulSets, and ReplicaSets.
 	AppsV1() apps.AppsV1Interface
-	// CoreV1 supplies access to PVCs, Pods, and Helm release Secrets.
+	// CoreV1 supplies access to PVCs and Pods.
 	CoreV1() core.CoreV1Interface
 }
 
@@ -65,11 +65,11 @@ func selectCategories(categories []Category) (selection, error) {
 }
 
 // ownerCandidate retains the canonical owner identity and the names that may
-// appear on associated resources. For a Component, releaseName is spec.name.
+// appear on associated resources.
 type ownerCandidate struct {
 	Owner
-	aliases     []string
-	releaseName string
+	aliases      []string
+	volumeStatus []doguv3api.VolumeStatus
 }
 
 // matches reports whether a nonempty resource name identifies this owner.
@@ -90,7 +90,8 @@ func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidat
 			owners = append(owners, q.ownersV3(dogus)...)
 		}
 		if selected[DoguV2] {
-			owners = append(owners, q.ownersV2(dogus)...)
+			q.v2Owners = q.ownersV2(dogus)
+			owners = append(owners, q.v2Owners...)
 		}
 	}
 	if selected[Component] {
@@ -103,11 +104,12 @@ func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidat
 	return owners, nil
 }
 
-// doguResource holds the CR identity, short dogu name, and spec.doguApiVersion.
+// doguResource holds the fields needed to identify a Dogu and find its PVCs.
 type doguResource struct {
-	name      string
-	shortName string
-	version   doguv3api.DoguApiVersion
+	name         string
+	shortName    string
+	version      doguv3api.DoguApiVersion
+	volumeStatus []doguv3api.VolumeStatus
 }
 
 // listDogus reads the fields needed to identify and classify Dogu CRs.
@@ -119,9 +121,10 @@ func (r *reader) listDogus(ctx context.Context, namespace string) ([]doguResourc
 	dogus := make([]doguResource, 0, len(list.Items))
 	for _, dogu := range list.Items {
 		dogus = append(dogus, doguResource{
-			name:      dogu.Name,
-			shortName: shortDoguName(dogu.Spec.Name),
-			version:   dogu.Spec.DoguApiVersion,
+			name:         dogu.Name,
+			shortName:    shortDoguName(dogu.Spec.Name),
+			version:      dogu.Spec.DoguApiVersion,
+			volumeStatus: dogu.Status.VolumeStatus,
 		})
 	}
 	return dogus, nil
@@ -135,9 +138,8 @@ func shortDoguName(name string) string {
 }
 
 // Inventory collects eligible owners and claims. It looks up each V2 Dogu's
-// data PVC by the CR name. Other claims qualify through Deployment or
-// StatefulSet references and provenance. Read or validation errors discard
-// the inventory.
+// data PVC by the CR name, uses volumeStatus for V3, and follows labeled
+// workloads for Components. Read or validation errors discard the inventory.
 func (r *reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
@@ -154,10 +156,17 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	result := Inventory{Owners: make([]Owner, 0, len(owners)), Claims: []Claim{}}
 	for _, owner := range owners {
 		result.Owners = append(result.Owners, owner.Owner)
-		if owner.Category == DoguV2 {
-			if err := query.collectV2DataPVC(ctx, owner); err != nil {
-				return Inventory{}, err
-			}
+		var err error
+		switch owner.Category {
+		case DoguV2:
+			err = query.collectV2Claims(ctx, owner)
+		case DoguV3:
+			err = query.collectV3Claims(ctx, owner, nil, nil)
+		case Component:
+			err = query.collectComponent(ctx, owner)
+		}
+		if err != nil {
+			return Inventory{}, err
 		}
 	}
 	slices.SortFunc(result.Owners, func(a, b Owner) int {
@@ -166,30 +175,22 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	if len(owners) == 0 {
-		return result, nil
-	}
-	workloads, err := r.listWorkloads(ctx, namespace)
-	if err != nil {
-		return Inventory{}, err
-	}
-	for _, workload := range workloads {
-		if err := query.collect(ctx, workload, owners, nil); err != nil {
-			return Inventory{}, err
-		}
-	}
-	// Pod references enriches the inventory after the claims have been selected.
+	// Pod references enrich the inventory after the claims have been selected.
 	for _, claim := range query.claims {
 		if len(claim.Workloads) == 0 {
 			continue
 		}
-		if err := r.attachPods(ctx, namespace, query.claims, workloads); err != nil {
+		if err := r.attachPods(ctx, namespace, query.claims, query.workloads); err != nil {
 			return Inventory{}, err
 		}
 		break
 	}
 	for _, name := range slices.Sorted(maps.Keys(query.claims)) {
-		result.Claims = append(result.Claims, *query.claims[name])
+		claim := query.claims[name]
+		slices.SortFunc(claim.Workloads, func(a, b ClaimWorkload) int {
+			return compareWorkloadRefs(a.Workload, b.Workload)
+		})
+		result.Claims = append(result.Claims, *claim)
 	}
 	return result, nil
 }
@@ -222,8 +223,24 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	if err != nil {
 		return PodSelection{}, err
 	}
-	if err := query.collect(ctx, *work, owners, pod); err != nil {
-		return PodSelection{}, err
+	podClaims := map[string]bool{}
+	for _, volume := range pod.Spec.Volumes {
+		if claim := volume.PersistentVolumeClaim; claim != nil {
+			podClaims[claim.ClaimName] = true
+		}
+	}
+	for _, owner := range owners {
+		var err error
+		switch {
+		case owner.Category == DoguV3:
+			err = query.collectV3Claims(ctx, owner, work, podClaims)
+		case owner.Category == DoguV2 && owner.ownsV2Workload(*work),
+			owner.Category == Component && owner.ownsComponentWorkload(*work):
+			err = query.collectWorkloadClaims(ctx, owner, *work, pod, podClaims)
+		}
+		if err != nil {
+			return PodSelection{}, err
+		}
 	}
 	for _, volume := range pod.Spec.Volumes {
 		claim := volume.PersistentVolumeClaim

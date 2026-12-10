@@ -56,13 +56,14 @@ func statefulSet(s *appsv1.StatefulSet) workload {
 }
 
 // listWorkloads returns the supported workloads ordered by kind and name.
-func (r *reader) listWorkloads(ctx context.Context, namespace string) ([]workload, error) {
+func (r *reader) listWorkloads(ctx context.Context, namespace, selector string) ([]workload, error) {
 	apps := r.kube.AppsV1()
-	deployments, err := apps.Deployments(namespace).List(ctx, metav1.ListOptions{})
+	options := metav1.ListOptions{LabelSelector: selector}
+	deployments, err := apps.Deployments(namespace).List(ctx, options)
 	if err != nil {
 		return nil, fmt.Errorf("list Deployments in namespace %q: %w", namespace, err)
 	}
-	sets, err := apps.StatefulSets(namespace).List(ctx, metav1.ListOptions{})
+	sets, err := apps.StatefulSets(namespace).List(ctx, options)
 	if err != nil {
 		return nil, fmt.Errorf("list StatefulSets in namespace %q: %w", namespace, err)
 	}
@@ -74,12 +75,16 @@ func (r *reader) listWorkloads(ctx context.Context, namespace string) ([]workloa
 		workloads = append(workloads, statefulSet(&sets.Items[i]))
 	}
 	slices.SortFunc(workloads, func(a, b workload) int {
-		if cmp := strings.Compare(a.ref.Kind, b.ref.Kind); cmp != 0 {
-			return cmp
-		}
-		return strings.Compare(a.ref.Name, b.ref.Name)
+		return compareWorkloadRefs(a.ref, b.ref)
 	})
 	return workloads, nil
+}
+
+func compareWorkloadRefs(a, b ResourceRef) int {
+	if cmp := strings.Compare(a.Kind, b.Kind); cmp != 0 {
+		return cmp
+	}
+	return strings.Compare(a.Name, b.Name)
 }
 
 // hasClaimVolumes reports whether the volume list references any PVC.
@@ -147,14 +152,10 @@ type workloadController struct {
 // attachPods links observed pods to selected claims through their verified
 // workload controllers. It adds and sorts pod names in place and returns
 // required API read failures. The caller must discard partial changes on error.
-func (r *reader) attachPods(ctx context.Context, namespace string, claims map[string]*Claim, workloads []workload) error {
+func (r *reader) attachPods(ctx context.Context, namespace string, claims map[string]*Claim, workloads map[ResourceRef]workload) error {
 	pods, err := r.kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list Pods in namespace %q: %w", namespace, err)
-	}
-	workloadUIDs := make(map[ResourceRef]types.UID, len(workloads))
-	for _, workload := range workloads {
-		workloadUIDs[workload.ref] = workload.meta.UID
 	}
 	replicaSets := map[types.UID]workloadController{}
 	for i := range pods.Items {
@@ -182,7 +183,7 @@ func (r *reader) attachPods(ctx context.Context, namespace string, claims map[st
 				replicaSets[parent.UID] = work
 			}
 		}
-		if uid, ok := workloadUIDs[work.ref]; !ok || uid != work.uid {
+		if current, ok := workloads[work.ref]; !ok || current.meta.UID != work.uid {
 			continue
 		}
 		for _, volume := range pod.Spec.Volumes {

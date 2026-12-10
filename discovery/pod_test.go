@@ -52,10 +52,11 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 		wantError error
 		wantMount bool
 	}{
-		{name: "own ordinal only", podName: "store-3", claimName: "data-store-3", pvc: true, wantMount: true},
-		{name: "noncanonical ordinal", podName: "store-03", claimName: "data-store-03", pvc: true},
-		{name: "another ordinal mounted", podName: "store-3", claimName: "data-store-4", pvc: true},
+		{name: "V3 status claim", podName: "store-3", claimName: "data-store-3", pvc: true, wantMount: true},
+		{name: "V3 claim outside volume status", podName: "store-3", claimName: "data-store-4", pvc: true},
 		{name: "expected claim missing", podName: "store-3", claimName: "data-store-3", wantError: ErrMissingClaim},
+		{name: "noncanonical ordinal", podName: "store-03", claimName: "data-store-03", component: true, pvc: true},
+		{name: "another ordinal mounted", podName: "store-3", claimName: "data-store-4", component: true, pvc: true},
 		{name: "unmarked component template absent", podName: "store-3", claimName: "data-store-3", component: true},
 		{name: "marked component template absent", podName: "store-3", claimName: "data-store-3", component: true, marker: true, wantError: ErrMissingClaim},
 	} {
@@ -66,9 +67,10 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 				template.Labels = map[string]string{backupScopeLabel: "backup"}
 			}
 			set := fixtureStatefulSet(fixtureMeta("store"), 3, 5, *template)
-			var owner runtime.Object = fixtureDogu("owner", "official/store", doguv3.DoguApiVersionV3)
+			dogu := fixtureDogu("owner", "official/store", doguv3.DoguApiVersionV3)
+			dogu.Status.VolumeStatus = []doguv3.VolumeStatus{fixtureVolumeStatus("data-store-3", statefulSetKind, set.Name)}
+			var owner runtime.Object = dogu
 			category := DoguV3
-			set.Labels = map[string]string{doguNameLabel: "store"}
 			if tc.component {
 				owner = fixtureComponent("owner", "store", "", true)
 				category = Component
@@ -76,14 +78,14 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 			}
 			objects := []runtime.Object{owner, set}
 			if tc.pvc {
-				objects = append(objects, fixturePVC(tc.claimName, nil))
+				objects = append(objects, fixturePVC(tc.claimName, map[string]string{backupScopeLabel: ""}))
 			}
 			pod := fixturePod(tc.podName, []metav1.OwnerReference{fixtureRef("apps/v1", "StatefulSet", set)}, fixtureVolume("data", tc.claimName))
 			f := newDiscoveryFixture(t, objects...)
 
 			got, err := f.discovery().ResolvePod(t.Context(), pod, category)
 
-			// A qualifying mount matches both the current template and the pod's canonical ordinal.
+			// V3 uses volume status and Components use the current template and ordinal.
 			switch {
 			case tc.wantError != nil:
 				require.ErrorIs(t, err, tc.wantError)
