@@ -30,9 +30,25 @@ type patchOperation struct {
 // HasInjectedSidecar reports whether the Pod carries both the webhook's marker
 // and its export container. The Pod must be non-nil.
 func HasInjectedSidecar(pod *corev1.Pod) bool {
-	if pod.Annotations[injectedAnnotation] != "true" {
+	return pod.Annotations[injectedAnnotation] == "true" && HasSidecar(pod)
+}
+
+// InjectedSidecarReady reports whether the non-nil Pod has the webhook's
+// injected export container and Kubernetes reports that container as ready.
+func InjectedSidecarReady(pod *corev1.Pod) bool {
+	if !HasInjectedSidecar(pod) {
 		return false
 	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == sidecarName {
+			return status.Ready
+		}
+	}
+	return false
+}
+
+// HasSidecar reports whether the non-nil Pod specifies the export container.
+func HasSidecar(pod *corev1.Pod) bool {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == sidecarName {
 			return true

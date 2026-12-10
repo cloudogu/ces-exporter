@@ -23,8 +23,8 @@ import (
 	rclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// multinodeControllerProvider holds the clients, optional admission server,
-// and its Pod replacement operation for a Multinode exporter.
+// multinodeControllerProvider holds the clients and Discovery for a Multinode
+// exporter, plus its optional admission server and Pod replacement operation.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
 	doguClient      ecosystemDogusClient
@@ -32,13 +32,14 @@ type multinodeControllerProvider struct {
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
 	rtclient        rclient.Client
+	discovery       discovery.Discovery
 	exportWebhook   *http.Server
 	podRestarter    *export.PodRestarter
 }
 
-// newMultinodeControllerProvider creates the cluster clients for the existing
-// controllers and shares one Discovery between the optional webhook and Pod
-// restarter. Setup errors abort startup.
+// newMultinodeControllerProvider creates the cluster clients and shares one
+// Discovery between the v2 API, the optional webhook, and the Pod restarter.
+// Setup errors abort startup.
 func newMultinodeControllerProvider(config core.Configuration) (*multinodeControllerProvider, error) {
 	clusterConfig, err := ctrl.GetConfig()
 	if err != nil {
@@ -66,14 +67,15 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
 	}
+	migrationDogus, err := ecoSystemV3.NewForConfig(clusterConfig)
+	if err != nil {
+		return nil, fmt.Errorf("create migration Discovery Dogu client: %w", err)
+	}
+	discover := discovery.New(cl, migrationDogus, componentClient)
+
 	var webhook *http.Server
 	var podRestarter *export.PodRestarter
 	if config.ExportWebhook.CertDir != "" {
-		migrationDogus, err := ecoSystemV3.NewForConfig(clusterConfig)
-		if err != nil {
-			return nil, fmt.Errorf("create migration Discovery Dogu client: %w", err)
-		}
-		discover := discovery.New(cl, migrationDogus, componentClient)
 		webhook, err = newExportWebhook(config, cl, discover)
 		if err != nil {
 			return nil, err
@@ -88,14 +90,16 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		config:          &config,
 		bclient:         bclient,
 		rtclient:        rtclient,
+		discovery:       discover,
 		exportWebhook:   webhook,
 		podRestarter:    podRestarter,
 	}, nil
 }
 
-// createControllers builds the Multinode API controllers and starts the
-// configured export schedule with a ConfigMap client scoped to the exporter namespace.
-func (m *multinodeControllerProvider) createControllers(_ context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller) {
+// createControllers builds the Multinode API controllers, supplies the v2
+// export mode provider with Discovery and namespaced Pod and Service clients, and starts
+// the configured export schedule with a ConfigMap client.
+func (m *multinodeControllerProvider) createControllers(_ context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller, *export.ControllerV2) {
 	configMaps := m.client.CoreV1().ConfigMaps(m.config.Namespace)
 	secrets := m.client.CoreV1().Secrets(m.config.Namespace)
 	globalConfigRepo := repository.NewGlobalConfigRepository(configMaps)
@@ -116,6 +120,9 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	exportModeProvider := export.NewMultinodeExportModeProvider(m.config.Namespace, configMaps, dogus, services)
 	exportModeController := export.NewController(exportModeProvider)
 
+	exportModeProviderV2 := export.NewMultinodeExportModeProviderV2(m.config.Namespace, m.discovery, m.client.CoreV1().Pods(m.config.Namespace), services)
+	exportModeControllerV2 := export.NewControllerV2(exportModeProviderV2)
+
 	// start cron job for setting export mode. See env variable "EXPORT_CRON" for timetable
 	go m.startCronJob(configMaps)
 
@@ -134,7 +141,7 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	maintenanceModeProvider := maintenance.NewMultinodeProvider(maintenanceModeAdapter)
 	maintenanceModeController := maintenance.NewController(maintenanceModeProvider)
 
-	return systemInfoController, configController, maintenanceModeController, exportModeController
+	return systemInfoController, configController, maintenanceModeController, exportModeController, exportModeControllerV2
 }
 
 // startCronJob runs the configured export schedule with the namespaced ConfigMap

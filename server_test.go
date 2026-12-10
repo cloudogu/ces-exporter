@@ -15,6 +15,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
+// Test_createServer verifies server construction for the supported deployment modes.
 func Test_createServer(t *testing.T) {
 	t.Run("for multinode", func(t *testing.T) {
 		// override default controller method to retrieve a kube config
@@ -34,6 +35,7 @@ func Test_createServer(t *testing.T) {
 		cv1.EXPECT().PersistentVolumeClaims(mock.Anything).Return(nil)
 		cv1.EXPECT().Secrets("").Return(nil)
 		cv1.EXPECT().Services("").Return(nil)
+		cv1.EXPECT().Pods(conf.Namespace).Return(nil)
 
 		componentClient := newMockEcosystemComponentClient(t)
 		componentClient.EXPECT().Components(mock.Anything).Return(nil)

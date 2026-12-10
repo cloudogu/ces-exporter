@@ -3,6 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+
 	"github.com/cloudogu/ces-exporter/configuration"
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/cloudogu/ces-exporter/export"
@@ -11,9 +15,6 @@ import (
 	libcore "github.com/cloudogu/cesapp-lib/core"
 	"github.com/cloudogu/cesapp-lib/registry"
 	"go.etcd.io/etcd/client/v2"
-	"log/slog"
-	"os"
-	"strconv"
 )
 
 const (
@@ -36,7 +37,7 @@ type classicControllerProvider struct {
 	reg    watchConfigurationContext
 }
 
-func (c *classicControllerProvider) createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller) {
+func (c *classicControllerProvider) createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller, *export.ControllerV2) {
 	watchApiKeyConfig(ctx, c.reg, c.config)
 	watchSshKeyConfig(ctx, c.reg, c.write)
 
@@ -55,7 +56,8 @@ func (c *classicControllerProvider) createControllers(ctx context.Context) (*sys
 	return systemInfoController,
 		configurationController,
 		maintenanceModeController,
-		exportModeController
+		exportModeController,
+		nil
 }
 
 func newClassicControllerProvider(conf *core.Configuration) (*classicControllerProvider, error) {

@@ -64,10 +64,9 @@ rules:
       - get
       - list
       - update
-  {{- if .Values.webhook.enabled }}
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list, delete]
+    verbs: [list]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
     verbs: [list]
@@ -75,7 +74,14 @@ rules:
     resources: [deployments, statefulsets]
     verbs: [list]
   - apiGroups: [apps]
-    resources: [deployments, statefulsets, replicasets]
+    resources: [replicasets]
+    verbs: [get]
+  {{- if .Values.webhook.enabled }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
     verbs: [get]
   {{- end }}
   - apiGroups:

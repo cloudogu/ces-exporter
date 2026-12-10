@@ -9,3 +9,8 @@ type doguExport struct {
 type exportModeStatus struct {
 	IsActive bool `json:"isActive"`
 }
+
+type exportConnection struct {
+	EndpointID   string `json:"endpointid"`
+	EndpointPort int    `json:"endpointport"`
+}

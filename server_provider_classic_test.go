@@ -39,6 +39,8 @@ func TestWriteAuthorizedKey(t *testing.T) {
 	})
 }
 
+// TestUpdateApiKeysAndSshKey verifies that the Classic controller setup
+// starts the watchers that apply registry changes to the API and SSH keys.
 func TestUpdateApiKeysAndSshKey(t *testing.T) {
 	t.Run("will update apiKey", func(t *testing.T) {
 		err := os.Setenv(fqdnEnv, "fqdn")
@@ -105,7 +107,7 @@ func TestUpdateApiKeysAndSshKey(t *testing.T) {
 
 		srv.controllerProvider = provider
 
-		_, _, _, _ = provider.createControllers(context.Background())
+		provider.createControllers(context.Background())
 
 		assert.Equal(t, "original", srv.config.ApiKey)
 		time.Sleep(100 * time.Millisecond)

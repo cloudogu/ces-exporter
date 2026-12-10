@@ -45,7 +45,7 @@ type kubernetesClient interface {
 }
 
 type controllerProvider interface {
-	createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller)
+	createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller, *export.ControllerV2)
 }
 
 // server runs the exporter HTTP API and optional HTTPS admission endpoint.
@@ -133,8 +133,10 @@ func (s *server) run(ctx context.Context) error {
 	return serveErr
 }
 
+// createEndpoints initializes the controllers and returns the exporter HTTP
+// handler with all API routes mounted under the configured base path.
 func (s *server) createEndpoints(ctx context.Context) http.Handler {
-	systemInfoController, configController, maintenanceModeController, exportModeController := s.controllerProvider.createControllers(ctx)
+	systemInfoController, configController, maintenanceModeController, exportModeController, exportModeControllerV2 := s.controllerProvider.createControllers(ctx)
 
 	authMiddleware := core.NewAuthMiddleware(s.config)
 
@@ -152,8 +154,18 @@ func (s *server) createEndpoints(ctx context.Context) http.Handler {
 	rootHandler.HandleFunc("GET /maintenance/mode", authMiddleware(maintenanceModeController.GetMaintenanceMode))
 	rootHandler.HandleFunc("POST /maintenance/mode", authMiddleware(maintenanceModeController.SetMaintenanceMode))
 
+	if !s.config.IsClassic {
+		s.v2Api(rootHandler, authMiddleware, exportModeControllerV2)
+	}
 	router := http.NewServeMux()
 	router.Handle(fmt.Sprintf("%s/", s.config.BasePath), http.StripPrefix(s.config.BasePath, rootHandler))
 
 	return router
+}
+
+// v2Api registers the authenticated /v2 routes on the supplied rootHandler.
+// The export mode route is available in both modes and uses exportModeController.
+// Additional routes are registered only in multinode mode.
+func (s *server) v2Api(rootHandler *http.ServeMux, authMiddleware func(http.HandlerFunc) http.HandlerFunc, exportModeController *export.ControllerV2) {
+	rootHandler.HandleFunc("GET /v2/export/mode", authMiddleware(exportModeController.GetExportMode))
 }
