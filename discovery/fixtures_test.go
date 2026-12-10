@@ -10,10 +10,7 @@ import (
 	"testing"
 
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
-	componentclient "github.com/cloudogu/k8s-component-lib/client"
-	doguv2 "github.com/cloudogu/k8s-dogu-lib/v3/api/v2"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	dogufake "github.com/cloudogu/k8s-dogu-lib/v3/client/fake"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,20 +19,23 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // fixtureNamespace is the namespace used by the default objects and queries.
 const fixtureNamespace = "ces"
 
 // discoveryFixture holds isolated fake API stores and the Kubernetes boundary mock.
-// Set componentErr or add fake client reactors before starting a query to inject read errors.
+// Set a read error or add fake client reactors before starting a query to inject errors.
 type discoveryFixture struct {
-	t            *testing.T
-	kube         *MockKubernetes
-	builtIn      *kubefake.Clientset
-	dogus        *dogufake.Clientset
-	components   []componentv1.Component
-	componentErr error
+	client.Reader
+	t             *testing.T
+	kube          *MockKubernetes
+	builtIn       *kubefake.Clientset
+	doguListCalls int
+	doguErr       error
+	componentErr  error
 }
 
 // newDiscoveryFixture seeds the appropriate API stores with the supplied objects.
@@ -43,19 +43,20 @@ type discoveryFixture struct {
 func newDiscoveryFixture(t *testing.T, objects ...runtime.Object) *discoveryFixture {
 	t.Helper()
 	f := &discoveryFixture{t: t, kube: NewMockKubernetes(t)}
-	var builtIn, dogus []runtime.Object
+	var builtIn, resources []runtime.Object
 	for _, obj := range objects {
 		switch obj := obj.(type) {
-		case *doguv2.Dogu, *doguv3.Dogu:
-			dogus = append(dogus, obj)
-		case *componentv1.Component:
-			f.components = append(f.components, *obj.DeepCopy())
+		case *doguv3.Dogu, *componentv1.Component:
+			resources = append(resources, obj)
 		default:
 			builtIn = append(builtIn, obj)
 		}
 	}
 	f.builtIn = kubefake.NewSimpleClientset(builtIn...)
-	f.dogus = dogufake.NewSimpleClientset(dogus...)
+	scheme := runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme)
+	require.NoError(t, schemeBuilder.AddToScheme(scheme))
+	f.Reader = fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(resources...).Build()
 	return f
 }
 
@@ -64,37 +65,29 @@ func newDiscoveryFixture(t *testing.T, objects ...runtime.Object) *discoveryFixt
 func (f *discoveryFixture) discovery() Discovery {
 	f.kube.EXPECT().AppsV1().Return(f.builtIn.AppsV1()).Maybe()
 	f.kube.EXPECT().CoreV1().Return(f.builtIn.CoreV1()).Maybe()
-	return New(f.kube, f.dogus, f)
+	return New(f.kube, f)
 }
 
-// Components supplies the namespace-scoped Component client used by discovery.
-// The embedded interface on the returned client leaves unrelated API methods unused.
-func (f *discoveryFixture) Components(namespace string) componentclient.ComponentInterface {
-	return &fixtureComponentClient{fixture: f, namespace: namespace}
-}
-
-// fixtureComponentClient exposes only the Component read used by Discovery.
-type fixtureComponentClient struct {
-	componentclient.ComponentInterface
-	fixture   *discoveryFixture
-	namespace string
-}
-
-// List checks the migration selector and returns the fixture's response for this
-// namespace. Objects with a mismatched eligibility label can model a stale API response.
-func (c *fixtureComponentClient) List(_ context.Context, options metav1.ListOptions) (*componentv1.ComponentList, error) {
-	c.fixture.t.Helper()
-	require.Equal(c.fixture.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector)
-	if c.fixture.componentErr != nil {
-		return nil, c.fixture.componentErr
-	}
-	list := &componentv1.ComponentList{}
-	for _, component := range c.fixture.components {
-		if component.Namespace == c.namespace {
-			list.Items = append(list.Items, *component.DeepCopy())
+// List records Dogu reads and checks the Component migration selector.
+func (f *discoveryFixture) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	f.t.Helper()
+	switch list.(type) {
+	case *doguv3.DoguList:
+		f.doguListCalls++
+		if f.doguErr != nil {
+			return f.doguErr
 		}
+	case *componentv1.ComponentList:
+		options := (&client.ListOptions{}).ApplyOptions(opts)
+		require.NotNil(f.t, options.LabelSelector)
+		require.Equal(f.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector.String())
+		if f.componentErr != nil {
+			return f.componentErr
+		}
+		// Include ineligible Components to model a stale API response.
+		opts = []client.ListOption{client.InNamespace(options.Namespace)}
 	}
-	return list, nil
+	return f.Reader.List(ctx, list, opts...)
 }
 
 // fixtureMeta returns fresh namespaced metadata with a predictable, nonempty UID.
@@ -107,11 +100,6 @@ func fixtureMeta(name string) metav1.ObjectMeta {
 // Pass an empty version to model a Dogu that uses the default V2 semantics.
 func fixtureDogu(name, qualifiedName string, version doguv3.DoguApiVersion) *doguv3.Dogu {
 	return &doguv3.Dogu{ObjectMeta: fixtureMeta(name), Spec: doguv3.DoguSpec{Name: qualifiedName, DoguApiVersion: version}}
-}
-
-// fixtureLegacyDogu creates a Dogu available from the legacy API endpoint.
-func fixtureLegacyDogu(name, qualifiedName string) *doguv2.Dogu {
-	return &doguv2.Dogu{ObjectMeta: fixtureMeta(name), Spec: doguv2.DoguSpec{Name: qualifiedName}}
 }
 
 // fixtureComponent creates a Component with independent CR, release and deployment

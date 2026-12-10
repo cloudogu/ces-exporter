@@ -104,7 +104,7 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 func TestResolvePodValidatesInputAndIgnoresUnmanagedVolumes(t *testing.T) {
 	t.Run("bad input and no claims", func(t *testing.T) {
 		// These requests cannot need a Kubernetes client.
-		discover := New(nil, nil, nil)
+		discover := New(nil, nil)
 		got, err := discover.ResolvePod(t.Context(), nil)
 		require.ErrorContains(t, err, "pod with a namespace")
 		require.Zero(t, got)
@@ -140,7 +140,7 @@ func TestResolvePodValidatesInputAndIgnoresUnmanagedVolumes(t *testing.T) {
 			got, err := f.discovery().ResolvePod(t.Context(), pod)
 			require.NoError(t, err)
 			require.Empty(t, got.Volumes)
-			require.Empty(t, f.dogus.Actions())
+			require.Zero(t, f.doguListCalls)
 		})
 	}
 }

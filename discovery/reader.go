@@ -7,14 +7,11 @@ import (
 	"slices"
 	"strings"
 
-	componentclient "github.com/cloudogu/k8s-component-lib/client"
 	doguv3api "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	doguclient "github.com/cloudogu/k8s-dogu-lib/v3/client"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apps "k8s.io/client-go/kubernetes/typed/apps/v1"
 	core "k8s.io/client-go/kubernetes/typed/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -34,16 +31,17 @@ type Kubernetes interface {
 	CoreV1() core.CoreV1Interface
 }
 
-// New constructs a Discovery using the supplied Kubernetes, Dogu, and Component clients.
-func New(kube Kubernetes, dogus doguclient.Interface, components componentclient.ComponentV1Alpha1Interface) Discovery {
-	return &reader{kube: kube, dogus: dogus, components: components}
+// New constructs a Discovery using the supplied Kubernetes and custom resource
+// readers. The custom resource reader's scheme must register Dogu v3beta1 and
+// Component v1.
+func New(kube Kubernetes, resources client.Reader) Discovery {
+	return &reader{kube: kube, resources: resources}
 }
 
 // reader runs read-only discovery against the supplied cluster clients.
 type reader struct {
-	kube       Kubernetes
-	dogus      doguclient.Interface
-	components componentclient.ComponentV1Alpha1Interface
+	kube      Kubernetes
+	resources client.Reader
 }
 
 // selection records which ownership paths a query should evaluate.
@@ -114,25 +112,8 @@ type doguResource struct {
 
 // listDogus reads the fields needed to identify and classify Dogu CRs.
 func (r *reader) listDogus(ctx context.Context, namespace string) ([]doguResource, error) {
-	list, err := r.dogus.DoguV3beta1().Dogus(namespace).List(ctx, metav1.ListOptions{})
-	// A missing V3 endpoint is expected on legacy installations. Errors such as
-	// denied access are returned so they cannot hide V3 owners.
-	if apierrors.IsNotFound(err) {
-		legacy, err := r.dogus.DoguV2().Dogus(namespace).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("list Dogus using v2 in namespace %q: %w", namespace, err)
-		}
-		dogus := make([]doguResource, 0, len(legacy.Items))
-		for _, dogu := range legacy.Items {
-			dogus = append(dogus, doguResource{
-				name:      dogu.Name,
-				shortName: shortDoguName(dogu.Spec.Name),
-				version:   doguv3api.DoguApiVersionV2,
-			})
-		}
-		return dogus, nil
-	}
-	if err != nil {
+	var list doguv3api.DoguList
+	if err := r.resources.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("list Dogus using v3beta1 in namespace %q: %w", namespace, err)
 	}
 	dogus := make([]doguResource, 0, len(list.Items))

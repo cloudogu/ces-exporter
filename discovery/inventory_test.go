@@ -10,13 +10,27 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
+
+func TestInventoryClaimsOf(t *testing.T) {
+	owner := Owner{Type: OwnerDogu, Name: "database", Category: DoguV3}
+	first := Claim{ClaimKey: ClaimKey{OwnerDogu, "database", "cache"}}
+	last := Claim{ClaimKey: ClaimKey{OwnerDogu, "database", "data"}}
+	inventory := Inventory{Claims: []Claim{
+		last,
+		{ClaimKey: ClaimKey{OwnerComponent, "database", "component-data"}},
+		{ClaimKey: ClaimKey{OwnerDogu, "other", "other-data"}},
+		first,
+	}}
+
+	require.Equal(t, []Claim{first, last}, inventory.ClaimsOf(owner))
+	require.Equal(t, last, inventory.Claims[0])
+	require.Empty(t, inventory.ClaimsOf(Owner{Type: OwnerDogu, Name: "missing"}))
+}
 
 // TestInventoryMixedOwners verifies the default category selection, canonical IDs,
 // retained StatefulSet claims and attachment of pods to current workload UIDs.
@@ -131,55 +145,16 @@ func TestDiscoverySkipsUnsupportedWorkloads(t *testing.T) {
 	require.True(t, actions[0].Matches("get", "replicasets"))
 }
 
-// TestInventoryLegacyEndpointFallback checks V2 data discovery with no mounted workload
-// and verifies that fallback occurs only when the modern endpoint returns NotFound.
-func TestInventoryLegacyEndpointFallback(t *testing.T) {
-	t.Run("modern endpoint absent", func(t *testing.T) {
-		f := newDiscoveryFixture(t, fixtureLegacyDogu("old", "official/old"), fixtureLegacyDogu("ephemeral", "ephemeral"), fixturePVC("old", nil))
-		// The modern API is missing on the legacy cluster, but both legacy CRs remain visible.
-		f.dogus.PrependReactor("list", "dogus", func(action k8stesting.Action) (bool, runtime.Object, error) {
-			if action.GetResource().Version == "v3beta1" {
-				return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "dogus"}, "")
-			}
-			return false, nil, nil
-		})
+func TestInventoryDoguListError(t *testing.T) {
+	f := newDiscoveryFixture(t)
+	f.doguErr = errors.New("dogu list denied")
 
-		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
+	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
 
-		// A data PVC requires no workload. A legacy Dogu without a PVC is still an owner.
-		require.NoError(t, err)
-		require.Equal(t, []Owner{{OwnerDogu, "ephemeral", DoguV2}, {OwnerDogu, "old", DoguV2}}, got.Owners)
-		require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "old", "old"}, Workloads: []ClaimWorkload{}}}, got.Claims)
-	})
-
-	for _, missingModern := range []bool{false, true} {
-		name := "modern read rejected"
-		if missingModern {
-			name = "legacy read rejected"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newDiscoveryFixture(t)
-			denied := errors.New("dogu list denied")
-			f.dogus.PrependReactor("list", "dogus", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				if missingModern && action.GetResource().Version == "v3beta1" {
-					return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "dogus"}, "")
-				}
-				return true, nil, denied
-			})
-
-			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
-
-			// A read failure is preserved and the query returns no partial result.
-			require.ErrorIs(t, err, denied)
-			require.Zero(t, got)
-			if missingModern {
-				require.ErrorContains(t, err, "using v2")
-			} else {
-				require.Len(t, f.dogus.Actions(), 1, "a modern read failure must not trigger fallback")
-				require.ErrorContains(t, err, "using v3beta1")
-			}
-		})
-	}
+	require.ErrorIs(t, err, f.doguErr)
+	require.ErrorContains(t, err, "using v3beta1")
+	require.Zero(t, got)
+	require.Equal(t, 1, f.doguListCalls)
 }
 
 // TestInventoryCategorySelection verifies invalid input, explicit category filtering,
@@ -187,7 +162,7 @@ func TestInventoryLegacyEndpointFallback(t *testing.T) {
 func TestInventoryCategorySelection(t *testing.T) {
 	t.Run("invalid input", func(t *testing.T) {
 		// Invalid scope and categories fail before Discovery needs any client.
-		discover := New(nil, nil, nil)
+		discover := New(nil, nil)
 		got, err := discover.Inventory(t.Context(), "")
 		require.ErrorContains(t, err, "requires a namespace")
 		require.Zero(t, got)
@@ -218,7 +193,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 		// An eligible Component needs a release name before claims can be attributed.
 		require.ErrorContains(t, err, "missing spec.name")
 		require.Zero(t, got)
-		require.Empty(t, f.dogus.Actions())
+		require.Zero(t, f.doguListCalls)
 	})
 }
 

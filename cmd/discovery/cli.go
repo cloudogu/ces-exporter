@@ -11,12 +11,14 @@ import (
 	"strings"
 
 	"github.com/cloudogu/ces-exporter/discovery"
-	componentclient "github.com/cloudogu/k8s-component-lib/client"
-	doguclient "github.com/cloudogu/k8s-dogu-lib/v3/client"
+	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
+	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 )
 
@@ -143,15 +145,16 @@ func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Inter
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("create Kubernetes client: %w", err)
 	}
-	dogus, err := doguclient.NewForConfig(restConfig)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("create Dogu client: %w", err)
+	scheme := runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme)
+	if err := schemeBuilder.AddToScheme(scheme); err != nil {
+		return nil, nil, "", fmt.Errorf("register discovery resource types: %w", err)
 	}
-	components, err := componentclient.NewForConfig(restConfig)
+	resources, err := client.New(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("create Component client: %w", err)
+		return nil, nil, "", fmt.Errorf("create discovery resource client: %w", err)
 	}
-	return discovery.New(kube, dogus, components), kube.CoreV1(), namespace, nil
+	return discovery.New(kube, resources), kube.CoreV1(), namespace, nil
 }
 
 // writeResult writes items in the validated format and uses tableRows for list

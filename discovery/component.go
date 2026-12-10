@@ -6,14 +6,15 @@ import (
 
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // componentOwners selects Components marked stateful in the queried namespace
 // and records their CR names and Helm release names.
 func (q *query) ownersComponent(ctx context.Context, namespace string) ([]ownerCandidate, error) {
-	list, err := q.reader.components.Components(namespace).List(ctx, metav1.ListOptions{LabelSelector: statefulComponentLabel + "=true"})
-	if err != nil {
+	var list componentv1.ComponentList
+	if err := q.reader.resources.List(ctx, &list, client.InNamespace(namespace),
+		client.MatchingLabels{statefulComponentLabel: "true"}); err != nil {
 		return nil, fmt.Errorf("list migration Components in namespace %q: %w", namespace, err)
 	}
 	var owners []ownerCandidate
