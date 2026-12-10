@@ -41,12 +41,12 @@ func Run(ctx context.Context, args []string, stdout io.Writer) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to parse cli options: %w", err)
 	}
 
 	client, core, namespace, err := clusterDiscovery(opts)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create cluster discovery: %w", err)
 	}
 	if opts.podName != "" {
 		pod, err := core.Pods(namespace).Get(ctx, opts.podName, metav1.GetOptions{})
