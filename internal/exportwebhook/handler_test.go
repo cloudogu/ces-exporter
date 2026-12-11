@@ -2,7 +2,6 @@ package exportwebhook
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/cloudogu/ces-exporter/discovery"
+	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	dogufake "github.com/cloudogu/k8s-dogu-lib/v3/client/fake"
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -21,17 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
-
-// v2Discovery limits the test's real pod lookup to the V2 Dogu category.
-type v2Discovery struct {
-	discovery.Discovery
-}
-
-// ResolvePod queries the fixture's V2 Dogu API and forwards the result or error.
-func (d v2Discovery) ResolvePod(ctx context.Context, pod *corev1.Pod, _ ...discovery.Category) (discovery.PodSelection, error) {
-	return d.Discovery.ResolvePod(ctx, pod, discovery.DoguV2)
-}
 
 // TestAdmissionExportMode checks the reusable ConfigMap, real PVC discovery
 // for an unsaved Pod, patch application, and fail-open behavior on read errors.
@@ -53,17 +43,19 @@ func TestAdmissionExportMode(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: doguName, Namespace: namespace, UID: "set", Labels: map[string]string{"dogu.name": doguName}},
 		Spec:       appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{volume, alias, external}}}},
 	}
-	kube := kubefake.NewSimpleClientset(set,
-		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: doguName, Namespace: namespace}},
+	kube := kubefake.NewSimpleClientset(
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: keyName, Namespace: namespace}, Data: map[string]string{"publicKey": "test-key"}},
 	)
-	dogus := dogufake.NewSimpleClientset(&doguv3.Dogu{
+	dogu := &doguv3.Dogu{
 		ObjectMeta: metav1.ObjectMeta{Name: doguName, Namespace: namespace},
 		Spec:       doguv3.DoguSpec{Name: "official/" + doguName, DoguApiVersion: doguv3.DoguApiVersionV2},
-	})
-	// Scope this fixture to V2 so the real resolver reads the Dogu and PVC
-	// without requiring a Component API for this one workload.
-	discover := v2Discovery{Discovery: discovery.New(kube, dogus, nil)}
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: doguName, Namespace: namespace}}
+	scheme := runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme)
+	require.NoError(t, schemeBuilder.AddToScheme(scheme))
+	resources := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dogu, pvc, set).Build()
+	discover := discovery.New(resources)
 	configMaps := kube.CoreV1().ConfigMaps(namespace)
 	handler := NewHandler(Config{Namespace: namespace, SidecarImage: "test-sidecar", PublicKeyConfigMap: keyName, PublicKeyDataKey: "publicKey"}, configMaps, discover)
 	pod := corev1.Pod{

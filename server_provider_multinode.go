@@ -12,11 +12,15 @@ import (
 	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/ces-exporter/maintenance"
 	"github.com/cloudogu/ces-exporter/systeminfo"
+	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
 	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
-	ecoSystemV3 "github.com/cloudogu/k8s-dogu-lib/v3/client"
+	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
+	appsv1 "k8s.io/api/apps/v1"
+	coreapi "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -69,11 +73,16 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	var webhook *http.Server
 	var podRestarter *export.PodRestarter
 	if config.ExportWebhook.CertDir != "" {
-		migrationDogus, err := ecoSystemV3.NewForConfig(clusterConfig)
-		if err != nil {
-			return nil, fmt.Errorf("create migration Discovery Dogu client: %w", err)
+		scheme := runtime.NewScheme()
+		schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, coreapi.AddToScheme)
+		if err := schemeBuilder.AddToScheme(scheme); err != nil {
+			return nil, fmt.Errorf("register migration Discovery resource types: %w", err)
 		}
-		discover := discovery.New(cl, migrationDogus, componentClient)
+		resources, err := rclient.New(clusterConfig, rclient.Options{Scheme: scheme})
+		if err != nil {
+			return nil, fmt.Errorf("create migration Discovery resource client: %w", err)
+		}
+		discover := discovery.New(resources)
 		webhook, err = newExportWebhook(config, cl, discover)
 		if err != nil {
 			return nil, err
