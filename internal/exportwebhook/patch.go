@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
@@ -41,10 +42,10 @@ func HasInjectedSidecar(pod *corev1.Pod) bool {
 	return false
 }
 
-// injectionPatch encodes the sidecar, key volume, and marker additions. The
+// injectionPatch encodes the sidecar, key volume, marker, and endpoint label. The
 // selected volumes must refer to the supplied Pod. A previously injected
 // sidecar yields no patch. Reserved name collisions and encoding errors fail.
-func injectionPatch(pod *corev1.Pod, volumes []discovery.PodVolume, config Config) ([]byte, error) {
+func injectionPatch(pod *corev1.Pod, volumes []discovery.PodVolume, config Config, endpointID string) ([]byte, error) {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == sidecarName {
 			if pod.Annotations[injectedAnnotation] == "true" {
@@ -77,6 +78,12 @@ func injectionPatch(pod *corev1.Pod, volumes []discovery.PodVolume, config Confi
 	} else {
 		annotationPath := "/metadata/annotations/" + strings.ReplaceAll(injectedAnnotation, "/", "~1")
 		patch = append(patch, patchOperation{Op: "add", Path: annotationPath, Value: "true"})
+	}
+	if len(pod.Labels) == 0 {
+		patch = append(patch, patchOperation{Op: "add", Path: "/metadata/labels", Value: map[string]string{exportendpoint.LabelKey: endpointID}})
+	} else {
+		labelPath := "/metadata/labels/" + strings.ReplaceAll(exportendpoint.LabelKey, "/", "~1")
+		patch = append(patch, patchOperation{Op: "add", Path: labelPath, Value: endpointID})
 	}
 	return json.Marshal(patch)
 }

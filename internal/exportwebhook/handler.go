@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	"github.com/cloudogu/k8s-registry-lib/repository"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -121,7 +122,11 @@ func (h *handler) mutate(ctx context.Context, req *admissionv1.AdmissionRequest)
 	if len(selection.Volumes) == 0 {
 		return nil, nil
 	}
-	patch, err := injectionPatch(&pod, selection.Volumes, h.config)
+	if selection.Workload == nil {
+		return nil, fmt.Errorf("resolve export endpoint for Pod %q: missing workload", pod.Name)
+	}
+	endpointID := exportendpoint.ID(*selection.Workload, selection.Ordinal)
+	patch, err := injectionPatch(&pod, selection.Volumes, h.config, endpointID)
 	if err != nil || len(patch) == 0 {
 		return patch, err
 	}

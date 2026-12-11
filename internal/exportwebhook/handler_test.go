@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	jsonpatch "github.com/evanphx/json-patch/v5"
@@ -100,6 +101,7 @@ func TestAdmissionExportMode(t *testing.T) {
 	require.Len(t, mutated.Spec.Containers, 2)
 	require.Equal(t, pod.Spec.Containers[0], mutated.Spec.Containers[0])
 	require.Equal(t, "keep", mutated.Annotations["application"])
+	require.Equal(t, "statefulset.nexus.0", mutated.Labels[exportendpoint.LabelKey])
 	require.Len(t, mutated.Spec.Volumes, 4)
 	require.Equal(t, keyName, mutated.Spec.Volumes[3].ConfigMap.Name)
 	sidecar := mutated.Spec.Containers[1]
@@ -108,6 +110,24 @@ func TestAdmissionExportMode(t *testing.T) {
 		{Name: keyVolumeName, MountPath: "/root/.ssh/authorized_keys", SubPath: "publicKey", ReadOnly: true},
 		{Name: volume.Name, MountPath: "/export/nexus", ReadOnly: true},
 	}, sidecar.VolumeMounts)
+
+	t.Run("preserves existing pod labels", func(t *testing.T) {
+		labeledPod := pod.DeepCopy()
+		labeledPod.Labels = map[string]string{"app": "nexus", exportendpoint.LabelKey: "stale"}
+		labeledRaw, err := json.Marshal(labeledPod)
+		require.NoError(t, err)
+		labeledRequest := request.DeepCopy()
+		labeledRequest.Object.Raw = labeledRaw
+
+		response := admit(t, handler, labeledRequest)
+		patch, err := jsonpatch.DecodePatch(response.Patch)
+		require.NoError(t, err)
+		patched, err := patch.Apply(labeledRaw)
+		require.NoError(t, err)
+		var mutated corev1.Pod
+		require.NoError(t, json.Unmarshal(patched, &mutated))
+		require.Equal(t, map[string]string{"app": "nexus", exportendpoint.LabelKey: "statefulset.nexus.0"}, mutated.Labels)
+	})
 
 	request.Object.Raw = patched
 	require.Empty(t, admit(t, handler, &request).Patch)
