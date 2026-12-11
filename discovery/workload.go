@@ -163,15 +163,7 @@ type workloadController struct {
 // workload controllers. It adds and sorts pod names in place and returns
 // required API read failures. The caller must discard partial changes on error.
 func (r *Reader) attachPods(ctx context.Context, namespace string, claims map[string]*Claim, workloads map[ResourceRef]workload) error {
-	// Pods can only be attached to claims used by a workload.
-	hasWorkload := false
-	for _, claim := range claims {
-		if len(claim.Workloads) > 0 {
-			hasWorkload = true
-			break
-		}
-	}
-	if !hasWorkload {
+	if !claimsHaveWorkloads(claims) {
 		return nil
 	}
 
@@ -188,40 +180,14 @@ func (r *Reader) attachPods(ctx context.Context, namespace string, claims map[st
 		}) {
 			continue
 		}
-		var work workloadController
-		switch {
-		case appController(parent, statefulSetKind):
-			work = workloadController{ref: ResourceRef{Kind: statefulSetKind, Name: parent.Name}, uid: parent.UID}
-		case appController(parent, replicaSetKind):
-			// Several pods may share a ReplicaSet. Reuse its resolved parent
-			// while checking Deployment identity against the inventory snapshot.
-			var cached bool
-			work, cached = replicaSets[parent.UID]
-			if !cached {
-				var err error
-				work, err = r.replicaSetDeployment(ctx, namespace, pod.Name, parent)
-				if err != nil {
-					return err
-				}
-				replicaSets[parent.UID] = work
-			}
+		work, err := r.inventoryPodController(ctx, namespace, pod.Name, parent, replicaSets)
+		if err != nil {
+			return err
 		}
 		if current, ok := workloads[work.ref]; !ok || current.meta.UID != work.uid {
 			continue
 		}
-		for _, volume := range pod.Spec.Volumes {
-			pvc := volume.PersistentVolumeClaim
-			if pvc == nil || claims[pvc.ClaimName] == nil {
-				continue
-			}
-			claim := claims[pvc.ClaimName]
-			for i := range claim.Workloads {
-				use := &claim.Workloads[i]
-				if use.Workload == work.ref && !slices.Contains(use.PodNames, pod.Name) {
-					use.PodNames = append(use.PodNames, pod.Name)
-				}
-			}
-		}
+		attachPodToClaims(pod, work.ref, claims)
 	}
 	for _, claim := range claims {
 		for _, use := range claim.Workloads {
@@ -229,6 +195,54 @@ func (r *Reader) attachPods(ctx context.Context, namespace string, claims map[st
 		}
 	}
 	return nil
+}
+
+func claimsHaveWorkloads(claims map[string]*Claim) bool {
+	for _, claim := range claims {
+		if len(claim.Workloads) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Reader) inventoryPodController(ctx context.Context, namespace, podName string, parent *metav1.OwnerReference, replicaSets map[types.UID]workloadController) (workloadController, error) {
+	switch {
+	case appController(parent, statefulSetKind):
+		return workloadController{ref: ResourceRef{Kind: statefulSetKind, Name: parent.Name}, uid: parent.UID}, nil
+	case appController(parent, replicaSetKind):
+		// Several pods can share a ReplicaSet and its resolved Deployment.
+		if work, cached := replicaSets[parent.UID]; cached {
+			return work, nil
+		}
+		work, err := r.replicaSetDeployment(ctx, namespace, podName, parent)
+		if err != nil {
+			return workloadController{}, err
+		}
+		replicaSets[parent.UID] = work
+		return work, nil
+	default:
+		return workloadController{}, nil
+	}
+}
+
+func attachPodToClaims(pod *corev1.Pod, workload ResourceRef, claims map[string]*Claim) {
+	for _, volume := range pod.Spec.Volumes {
+		pvc := volume.PersistentVolumeClaim
+		if pvc == nil {
+			continue
+		}
+		claim := claims[pvc.ClaimName]
+		if claim == nil {
+			continue
+		}
+		for i := range claim.Workloads {
+			use := &claim.Workloads[i]
+			if use.Workload == workload && !slices.Contains(use.PodNames, pod.Name) {
+				use.PodNames = append(use.PodNames, pod.Name)
+			}
+		}
+	}
 }
 
 // replicaSetDeployment reads the ReplicaSet identified by ref and returns its
