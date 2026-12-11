@@ -60,7 +60,7 @@ func (q *query) loadV2Workloads(ctx context.Context) error {
 	}
 	byOwner := make(map[Owner][]workload, len(q.v2Owners))
 	for _, work := range workloads {
-		if !hasClaimVolumes(work.template.Spec.Volumes) {
+		if !hasClaimVolumes(work.template.Spec.Volumes) || (q.v2Target != nil && !q.v2Target.ownsV2Workload(work)) {
 			continue
 		}
 		for _, owner := range q.v2Owners {

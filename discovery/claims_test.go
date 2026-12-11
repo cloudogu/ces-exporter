@@ -10,7 +10,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -22,11 +21,15 @@ func TestComponentMountedClaimsUseBackupScope(t *testing.T) {
 	other := fixtureDeployment(fixtureMeta("other"), fixtureVolume("data", "other-data"))
 	other.Labels = map[string]string{componentv1.ComponentNameLabelKey: "other"}
 	marker := map[string]string{backupScopeLabel: ""}
+	otherSet := fixtureStatefulSet(fixtureMeta("other-store"), 0, 1, *fixturePVC("data", marker))
+	otherSet.Labels = map[string]string{componentv1.ComponentNameLabelKey: "other"}
 	rs := fixtureReplicaSet(fixtureMeta("database-rs"))
 	rs.OwnerReferences = []metav1.OwnerReference{fixtureRef("apps/v1", deploymentKind, work)}
 	pod := fixturePod("database-pod", []metav1.OwnerReference{fixtureRef("apps/v1", replicaSetKind, rs)},
 		work.Spec.Template.Spec.Volumes...)
-	f := newDiscoveryFixture(t, owner, work, other, rs, fixturePVC("data", marker), fixturePVC("cache", nil), fixturePVC("other-data", marker))
+	f := newDiscoveryFixture(t, owner, work, other, otherSet, rs,
+		fixturePVC("data", marker), fixturePVC("cache", nil),
+		fixturePVC("other-data", marker), fixturePVC("data-other-store-0", marker))
 	discover := f.discovery()
 
 	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, Component)
@@ -35,12 +38,10 @@ func TestComponentMountedClaimsUseBackupScope(t *testing.T) {
 	require.Equal(t, []Claim{{ClaimKey: key, Workloads: []ClaimWorkload{
 		{Workload: ResourceRef{deploymentKind, "database"}, DesiredReplicas: 1},
 	}}}, inventory.Claims)
-	for _, action := range f.builtIn.Actions() {
-		if action.Matches("list", "deployments") || action.Matches("list", "statefulsets") {
-			selector := action.(k8stesting.ListAction).GetListRestrictions().Labels
-			require.Equal(t, "k8s.cloudogu.com/component.name in (database,database-cr)", selector.String())
-		}
-		require.NotEqual(t, "secrets", action.GetResource().Resource)
+	selector := "k8s.cloudogu.com/component.name in (database,database-cr)"
+	require.Equal(t, []string{selector, selector}, f.workloadSelectors)
+	for _, read := range f.reads {
+		require.NotEqual(t, "secrets", read.resource)
 	}
 
 	got, err := discover.ResolvePod(t.Context(), pod, Component)
@@ -56,8 +57,7 @@ func TestInventoryV3ClaimWithoutWorkload(t *testing.T) {
 	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV3)
 	require.NoError(t, err)
 	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "db", "retained"}, Workloads: []ClaimWorkload{}}}, got.Claims)
-	require.Len(t, f.builtIn.Actions(), 1)
-	require.True(t, f.builtIn.Actions()[0].Matches("get", "persistentvolumeclaims"))
+	require.Equal(t, []fixtureRead{{"get", "persistentvolumeclaims"}}, f.reads)
 }
 
 // TestInventoryTemplateClaimFailures verifies that expected ordinal claims must
@@ -110,7 +110,8 @@ func TestTemplateClaimReadFailures(t *testing.T) {
 	f := newDiscoveryFixture(t, fixtureComponent("db", "db", "", true), set)
 	denied := errors.New("PVC access denied")
 	// Fault both read verbs and distinguish their context in the returned errors.
-	f.builtIn.PrependReactor("*", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, denied })
+	f.readErrors[fixtureRead{"get", "persistentvolumeclaims"}] = denied
+	f.readErrors[fixtureRead{"list", "persistentvolumeclaims"}] = denied
 	discover := f.discovery()
 
 	got, err := discover.Inventory(t.Context(), fixtureNamespace, Component)

@@ -11,7 +11,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stesting "k8s.io/client-go/testing"
 )
 
 // TestResolvePodCurrentDeployment verifies rollout behavior and preserves the
@@ -33,6 +32,8 @@ func TestResolvePodCurrentDeployment(t *testing.T) {
 
 	// A pod without an API record still resolves, and unrelated volumes are omitted.
 	require.NoError(t, err)
+	require.Equal(t, &ResourceRef{Kind: deploymentKind, Name: "legacy"}, got.Workload)
+	require.Nil(t, got.Ordinal)
 	require.Equal(t, []PodVolume{
 		{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, VolumeName: "data-first"},
 		{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, VolumeName: "data-second"},
@@ -92,10 +93,15 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 				require.Zero(t, got)
 			case tc.wantMount:
 				require.NoError(t, err)
+				require.Equal(t, &ResourceRef{Kind: statefulSetKind, Name: "store"}, got.Workload)
+				require.NotNil(t, got.Ordinal)
+				require.Equal(t, int32(3), *got.Ordinal)
 				require.Equal(t, []PodVolume{{ClaimKey: ClaimKey{OwnerDogu, "owner", tc.claimName}, VolumeName: "data"}}, got.Volumes)
 			default:
 				require.NoError(t, err)
 				require.Empty(t, got.Volumes)
+				require.Nil(t, got.Workload)
+				require.Nil(t, got.Ordinal)
 			}
 		})
 	}
@@ -106,7 +112,7 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 func TestResolvePodValidatesInputAndIgnoresUnmanagedVolumes(t *testing.T) {
 	t.Run("bad input and no claims", func(t *testing.T) {
 		// These requests cannot need a Kubernetes client.
-		discover := New(nil, nil)
+		discover := New(nil)
 		got, err := discover.ResolvePod(t.Context(), nil)
 		require.ErrorContains(t, err, "pod with a namespace")
 		require.Zero(t, got)
@@ -187,7 +193,7 @@ func TestResolvePodControllerFailures(t *testing.T) {
 			}
 			f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""), set, deploy, rs)
 			if !tc.mismatch {
-				f.builtIn.PrependReactor("get", tc.resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, denied })
+				f.readErrors[fixtureRead{"get", tc.resource}] = denied
 			}
 
 			got, err := f.discovery().ResolvePod(t.Context(), pod, DoguV2)

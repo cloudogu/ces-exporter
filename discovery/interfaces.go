@@ -31,6 +31,11 @@ type Discovery interface {
 	// Component workloads, including claims from inactive StatefulSet replicas.
 	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
 
+	// InventoryForOwner selects an eligible Dogu or Component by its CR name.
+	// An absent or ineligible owner yields an empty inventory. An eligible
+	// owner is included even if it has no claims.
+	InventoryForOwner(ctx context.Context, namespace string, ownerType OwnerType, ownerName string) (Inventory, error)
+
 	// ResolvePod returns the selected claims that the pod actually references
 	// and that belong to its current workload. For V2 it selects the data
 	// PVC named by the Dogu CR. The pod must have a namespace and may come

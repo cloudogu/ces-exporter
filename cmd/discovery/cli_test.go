@@ -57,24 +57,28 @@ func TestParseOptionsFormat(t *testing.T) {
 	}
 }
 
-// TestWriteResultPodVolumes verifies that the three formats expose the selected
-// volume fields and that a table starts with aligned column headings.
-func TestWriteResultPodVolumes(t *testing.T) {
+func TestWriteOutputPodSelection(t *testing.T) {
 	volumes := []discovery.PodVolume{{
 		ClaimKey:   discovery.ClaimKey{OwnerType: discovery.OwnerDogu, OwnerName: "nexus", PVCName: "nexus-data"},
 		VolumeName: "data",
 	}}
+	ordinal := int32(0)
+	selection := discovery.PodSelection{
+		Workload: &discovery.ResourceRef{Kind: "StatefulSet", Name: "nexus"},
+		Ordinal:  &ordinal,
+		Volumes:  volumes,
+	}
 	for _, format := range []string{"json", "yaml", "list"} {
 		t.Run(format, func(t *testing.T) {
 			var out bytes.Buffer
-			require.NoError(t, writeResult(&out, volumes, format, podVolumeRows))
+			require.NoError(t, writeOutput(&out, selection, format, podSelectionRows))
 			switch format {
 			case "json":
-				require.JSONEq(t, `[{"ownerType":"dogu","ownerName":"nexus","pvcName":"nexus-data","volumeName":"data"}]`, out.String())
+				require.JSONEq(t, `{"workload":{"kind":"StatefulSet","name":"nexus"},"ordinal":0,"volumes":[{"ownerType":"dogu","ownerName":"nexus","pvcName":"nexus-data","volumeName":"data"}]}`, out.String())
 			case "yaml":
-				require.Equal(t, "- ownerName: nexus\n  ownerType: dogu\n  pvcName: nexus-data\n  volumeName: data\n", out.String())
+				require.Equal(t, "ordinal: 0\nvolumes:\n- ownerName: nexus\n  ownerType: dogu\n  pvcName: nexus-data\n  volumeName: data\nworkload:\n  kind: StatefulSet\n  name: nexus\n", out.String())
 			case "list":
-				require.Equal(t, "VOLUME  PVC         OWNER TYPE  OWNER\ndata    nexus-data  dogu        nexus\n", out.String())
+				require.Equal(t, "VOLUME  PVC         OWNER TYPE  OWNER  WORKLOAD           ORDINAL\ndata    nexus-data  dogu        nexus  StatefulSet/nexus  0\n", out.String())
 			}
 		})
 	}
@@ -104,18 +108,21 @@ func TestWriteResultClaimTable(t *testing.T) {
 	require.Equal(t, []string{"legacy", "dogu", "legacy", "-", "-", "-", "-"}, strings.Fields(lines[3]))
 }
 
-// TestWriteResultEmpty verifies that empty output is represented as an empty
-// sequence in JSON and YAML and as a header-only table in list format.
-func TestWriteResultEmpty(t *testing.T) {
+// TestWriteOutputEmptyPodSelection checks the empty volume list and table.
+func TestWriteOutputEmptyPodSelection(t *testing.T) {
 	for _, format := range []string{"json", "yaml", "list"} {
 		t.Run(format, func(t *testing.T) {
 			var out bytes.Buffer
-			require.NoError(t, writeResult(&out, nil, format, podVolumeRows))
+			require.NoError(t, writeOutput(&out, discovery.PodSelection{Volumes: []discovery.PodVolume{}}, format, podSelectionRows))
 			if format == "list" {
-				require.Equal(t, "VOLUME  PVC  OWNER TYPE  OWNER\n", out.String())
+				require.Equal(t, "VOLUME  PVC  OWNER TYPE  OWNER  WORKLOAD  ORDINAL\n", out.String())
 				return
 			}
-			require.Equal(t, "[]\n", out.String())
+			if format == "json" {
+				require.JSONEq(t, `{"volumes":[]}`, out.String())
+				return
+			}
+			require.Equal(t, "volumes: []\n", out.String())
 		})
 	}
 }

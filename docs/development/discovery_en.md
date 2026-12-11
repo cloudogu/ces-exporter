@@ -24,9 +24,11 @@ The `k8s.cloudogu.com/stateful-component: "true"` label makes the Component elig
 
 Discovery follows explicit PVC references in the Pod template and StatefulSet claim templates. An existing PVC must carry the `k8s.cloudogu.com/backup-scope` label. Discovery skips missing explicit references because their labels are unavailable. A missing PVC for a desired replica results in an error when its claim template carries the label. Existing labeled PVCs from inactive replicas are included.
 
-## Namespace and Pod queries
+## Namespace, owner and Pod queries
 
 The **namespace query** (`Inventory`) returns the selected Dogus and components with their PVCs. When several workloads use the same PVC, one inventory entry lists all associated workloads. An inventory without PVCs can still contain Dogus or components.
+
+The **owner query** (`InventoryForOwner`) takes the namespace, owner type (`dogu` or `component`) and CR name (`metadata.name`). It collects PVCs and workloads for that owner. An absent or ineligible owner yields an empty inventory. An eligible owner appears in the result even if it has no PVCs.
 
 The **Pod query** (`ResolvePod`) returns the selected PVCs for a specific Pod and their volume names from `spec.volumes`. It uses the current workload definition. You can pass the Pod to the library before Kubernetes stores it.
 
@@ -65,7 +67,7 @@ go run ./cmd/discovery --context ces-test --namespace ecosystem --pod nexus-0
 
 ### Output format
 
-Use `--format` to select the output format for namespace and Pod queries. By default, or with `--format json`, the CLI returns a JSON array. `--format yaml` returns the same data as a YAML list. `--format list` displays a readable table with column headers. The PVC table contains one row per PVC and associated workload. PVCs without a workload get their own row. The Pod table contains one row per selected volume.
+Use `--format` to select JSON (the default), YAML, or a table (`list`). In JSON and YAML, namespace queries return a list of PVCs. Pod queries return an object with `volumes` and include `workload` when volumes are selected. StatefulSets also include `ordinal`. The PVC table contains one row per PVC and associated workload. PVCs without a workload get their own row. The Pod table contains one row per selected volume with the workload and ordinal.
 
 ```bash
 go run ./cmd/discovery --context ces-test --namespace ecosystem --category doguv3 --format list

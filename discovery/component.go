@@ -11,27 +11,29 @@ import (
 )
 
 // ownersComponent selects Components marked stateful in the queried namespace.
-func (q *query) ownersComponent(ctx context.Context, namespace string) ([]ownerCandidate, error) {
+func (q *query) ownersComponent(ctx context.Context, ownerName string) ([]ownerCandidate, error) {
 	var list componentv1.ComponentList
-	if err := q.reader.resources.List(ctx, &list, client.InNamespace(namespace),
-		client.MatchingLabels{statefulComponentLabel: "true"}); err != nil {
-		return nil, fmt.Errorf("list migration Components in namespace %q: %w", namespace, err)
+	opts := []client.ListOption{client.InNamespace(q.namespace), client.MatchingLabels{statefulComponentLabel: "true"}}
+	if ownerName != "" {
+		opts = append(opts, client.MatchingFields{"metadata.name": ownerName})
+	}
+	if err := q.reader.resources.List(ctx, &list, opts...); err != nil {
+		return nil, fmt.Errorf("list migration Components in namespace %q: %w", q.namespace, err)
 	}
 	var owners []ownerCandidate
 	for _, component := range list.Items {
-		if component.Labels[statefulComponentLabel] != "true" {
+		if ownerName != "" && component.Name != ownerName {
 			continue
 		}
-		if component.Spec.DeployNamespace != "" && component.Spec.DeployNamespace != namespace {
+		if component.Spec.DeployNamespace != "" && component.Spec.DeployNamespace != q.namespace {
 			continue
 		}
-		name := component.Spec.Name
-		if name == "" {
+		if component.Spec.Name == "" {
 			return nil, fmt.Errorf("component %q is missing spec.name", component.Name)
 		}
 		owners = append(owners, ownerCandidate{
 			Owner:   Owner{Type: OwnerComponent, Name: component.Name, Category: Component},
-			aliases: []string{component.Name, name},
+			aliases: []string{component.Name, component.Spec.Name},
 		})
 	}
 	return owners, nil
@@ -40,17 +42,15 @@ func (q *query) ownersComponent(ctx context.Context, namespace string) ([]ownerC
 func (q *query) collectComponent(ctx context.Context, owner ownerCandidate) error {
 	requirement, err := labels.NewRequirement(componentv1.ComponentNameLabelKey, labelselection.In, owner.aliases)
 	if err != nil {
-		return fmt.Errorf("build workload selector for Component %q: %w", owner.Name, err)
+		return fmt.Errorf("build requirement of workload selector for Component %q: %w", owner.Name, err)
 	}
 	workloads, err := q.reader.listWorkloads(ctx, q.namespace, labels.NewSelector().Add(*requirement).String())
 	if err != nil {
 		return err
 	}
 	for _, work := range workloads {
-		if owner.ownsComponentWorkload(work) {
-			if err := q.collectWorkloadClaims(ctx, owner, work, nil, nil); err != nil {
-				return err
-			}
+		if err := q.collectWorkloadClaims(ctx, owner, work, nil, nil); err != nil {
+			return err
 		}
 	}
 	return nil

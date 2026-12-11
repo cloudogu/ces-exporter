@@ -8,7 +8,7 @@ import (
 	doguv3api "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // ownersV3 selects Dogu CRs that explicitly declare V3 and retains their volume status.
@@ -92,17 +92,18 @@ func (q *query) v3Workload(ctx context.Context, ref ResourceRef) (workload, erro
 	if work, ok := q.workloads[ref]; ok {
 		return work, nil
 	}
-	apps := q.reader.kube.AppsV1()
+
+	key := client.ObjectKey{Namespace: q.namespace, Name: ref.Name}
 	if ref.Kind == deploymentKind {
-		deploy, err := apps.Deployments(q.namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-		if err != nil {
+		var deploy appsv1.Deployment
+		if err := q.reader.resources.Get(ctx, key, &deploy); err != nil {
 			return workload{}, fmt.Errorf("get Deployment %q: %w", ref.Name, err)
 		}
-		return deployment(deploy), nil
+		return deployment(&deploy), nil
 	}
-	set, err := apps.StatefulSets(q.namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-	if err != nil {
+	var set appsv1.StatefulSet
+	if err := q.reader.resources.Get(ctx, key, &set); err != nil {
 		return workload{}, fmt.Errorf("get StatefulSet %q: %w", ref.Name, err)
 	}
-	return statefulSet(set), nil
+	return statefulSet(&set), nil
 }

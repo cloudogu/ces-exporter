@@ -10,14 +10,14 @@ import (
 	doguv2 "github.com/cloudogu/k8s-dogu-lib/v3/api/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // query accumulates claims and caches cluster reads for one namespace or pod
 // lookup. Methods receive the request context for API reads. Callers discard
 // the query state on required read or validation failures.
 type query struct {
-	reader     *reader
+	reader     *Reader
 	namespace  string
 	claims     map[string]*Claim
 	pvcs       map[string]*corev1.PersistentVolumeClaim
@@ -26,11 +26,12 @@ type query struct {
 	workOwners map[ResourceRef]Owner
 
 	v2Owners    []ownerCandidate
+	v2Target    *ownerCandidate
 	v2Workloads map[Owner][]workload
 }
 
 // newQuery creates empty caches and claim state for a discovery in namespace.
-func (r *reader) newQuery(namespace string) *query {
+func (r *Reader) newQuery(namespace string) *query {
 	return &query{
 		reader:     r,
 		namespace:  namespace,
@@ -197,7 +198,8 @@ func (q *query) listPVCs(ctx context.Context) error {
 	if q.pvcsListed {
 		return nil
 	}
-	list, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).List(ctx, metav1.ListOptions{})
+	list := corev1.PersistentVolumeClaimList{}
+	err := q.reader.resources.List(ctx, &list, client.InNamespace(q.namespace))
 	if err != nil {
 		return fmt.Errorf("list PVCs in namespace %q: %w", q.namespace, err)
 	}
@@ -214,7 +216,8 @@ func (q *query) getPVC(ctx context.Context, name string) (*corev1.PersistentVolu
 	if pvc, ok := q.pvcs[name]; ok || q.pvcsListed {
 		return pvc, nil
 	}
-	pvc, err := q.reader.kube.CoreV1().PersistentVolumeClaims(q.namespace).Get(ctx, name, metav1.GetOptions{})
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := q.reader.resources.Get(ctx, client.ObjectKey{Namespace: q.namespace, Name: name}, pvc)
 	if apierrors.IsNotFound(err) {
 		q.pvcs[name] = nil
 		return nil, nil

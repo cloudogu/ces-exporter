@@ -3,65 +3,85 @@ package discovery
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // fixtureNamespace is the namespace used by the default objects and queries.
 const fixtureNamespace = "ces"
 
-// discoveryFixture holds isolated fake API stores and the Kubernetes boundary mock.
-// Set a read error or add fake client reactors before starting a query to inject errors.
+// discoveryFixture wraps a fake resource reader and records reads.
+// Set a read error before starting a query to inject failures.
 type discoveryFixture struct {
 	client.Reader
-	t             *testing.T
-	kube          *MockKubernetes
-	builtIn       *kubefake.Clientset
-	doguListCalls int
-	doguErr       error
-	componentErr  error
+	t                 *testing.T
+	doguListCalls     int
+	doguErr           error
+	componentErr      error
+	scheme            *runtime.Scheme
+	reads             []fixtureRead
+	readErrors        map[fixtureRead]error
+	workloadSelectors []string
 }
 
-// newDiscoveryFixture seeds the appropriate API stores with the supplied objects.
-// Kubernetes clients are mocked at the Discovery boundary and backed by in-memory typed clients.
+type fixtureRead struct {
+	verb, resource string
+}
+
+// newDiscoveryFixture seeds the fake resource reader with the supplied objects.
 func newDiscoveryFixture(t *testing.T, objects ...runtime.Object) *discoveryFixture {
 	t.Helper()
-	f := &discoveryFixture{t: t, kube: NewMockKubernetes(t)}
-	var builtIn, resources []runtime.Object
-	for _, obj := range objects {
-		switch obj := obj.(type) {
-		case *doguv3.Dogu, *componentv1.Component:
-			resources = append(resources, obj)
-		default:
-			builtIn = append(builtIn, obj)
-		}
-	}
-	f.builtIn = kubefake.NewSimpleClientset(builtIn...)
-	scheme := runtime.NewScheme()
-	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme)
-	require.NoError(t, schemeBuilder.AddToScheme(scheme))
-	f.Reader = fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(resources...).Build()
+	f := &discoveryFixture{t: t, readErrors: make(map[fixtureRead]error)}
+	f.scheme = runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, batchv1.AddToScheme)
+	require.NoError(t, schemeBuilder.AddToScheme(f.scheme))
+	f.Reader = fake.NewClientBuilder().
+		WithScheme(f.scheme).
+		WithRuntimeObjects(objects...).
+		WithIndex(&componentv1.Component{}, "metadata.name", func(obj client.Object) []string {
+			return []string{obj.GetName()}
+		}).
+		Build()
 	return f
 }
 
-// discovery connects the fixture's Apps, Core, Dogu and Component clients
-// to a Discovery that the test can query.
 func (f *discoveryFixture) discovery() Discovery {
-	f.kube.EXPECT().AppsV1().Return(f.builtIn.AppsV1()).Maybe()
-	f.kube.EXPECT().CoreV1().Return(f.builtIn.CoreV1()).Maybe()
-	return New(f.kube, f)
+	return New(f)
+}
+
+func (f *discoveryFixture) recordRead(verb string, obj runtime.Object) error {
+	f.t.Helper()
+	gk, err := apiutil.GVKForObject(obj, f.scheme)
+	require.NoError(f.t, err)
+	if verb == "list" {
+		gk.Kind = strings.TrimSuffix(gk.Kind, "List")
+	}
+	resource, _ := meta.UnsafeGuessKindToResource(gk)
+	read := fixtureRead{verb, resource.Resource}
+	f.reads = append(f.reads, read)
+	return f.readErrors[read]
+}
+
+func (f *discoveryFixture) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := f.recordRead("get", obj); err != nil {
+		return err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
 }
 
 // List records Dogu reads and checks the Component migration selector.
@@ -80,8 +100,17 @@ func (f *discoveryFixture) List(ctx context.Context, list client.ObjectList, opt
 		if f.componentErr != nil {
 			return f.componentErr
 		}
-		// Include ineligible Components to model a stale API response.
-		opts = []client.ListOption{client.InNamespace(options.Namespace)}
+	default:
+		switch list.(type) {
+		case *appsv1.DeploymentList, *appsv1.StatefulSetList:
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			if options.LabelSelector != nil {
+				f.workloadSelectors = append(f.workloadSelectors, options.LabelSelector.String())
+			}
+		}
+		if err := f.recordRead("list", list); err != nil {
+			return err
+		}
 	}
 	return f.Reader.List(ctx, list, opts...)
 }

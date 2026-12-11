@@ -12,7 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -110,6 +109,60 @@ func TestInventoryMixedOwners(t *testing.T) {
 			{Workload: ResourceRef{"Deployment", "legacy-app"}, DesiredReplicas: 1, PodNames: []string{"legacy-a", "legacy-z"}},
 		}},
 	}, got.Claims)
+
+	for _, owner := range got.Owners {
+		scoped, err := f.discovery().InventoryForOwner(t.Context(), fixtureNamespace, owner.Type, owner.Name)
+		require.NoError(t, err)
+		require.Equal(t, []Owner{owner}, scoped.Owners)
+		require.ElementsMatch(t, got.ClaimsOf(owner), scoped.Claims)
+	}
+}
+
+func TestInventoryForOwnerScopesValidation(t *testing.T) {
+	requested := fixtureDogu("requested", "official/alias", doguv3.DoguApiVersionV3)
+	requested.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "requested-data"}}
+	broken := fixtureDogu("broken", "official/broken", doguv3.DoguApiVersionV3)
+	broken.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "missing-data"}}
+	component := fixtureComponent("requested", "release", fixtureNamespace, true)
+	brokenComponent := fixtureComponent("broken-component", "", fixtureNamespace, true)
+	f := newDiscoveryFixture(t, requested, broken, component, brokenComponent, fixturePVC("requested-data", nil))
+	discover := f.discovery()
+
+	got, err := discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerDogu, "requested")
+	require.NoError(t, err)
+	require.Equal(t, []Owner{{Type: OwnerDogu, Name: "requested", Category: DoguV3}}, got.Owners)
+	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "requested", "requested-data"}, Workloads: []ClaimWorkload{}}}, got.Claims)
+
+	got, err = discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerComponent, "requested")
+	require.NoError(t, err)
+	require.Equal(t, []Owner{{Type: OwnerComponent, Name: "requested", Category: Component}}, got.Owners)
+	require.Empty(t, got.Claims)
+
+	got, err = discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerDogu, "alias")
+	require.NoError(t, err)
+	require.Equal(t, Inventory{Owners: []Owner{}, Claims: []Claim{}}, got)
+
+	got, err = discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerDogu, "broken")
+	require.ErrorIs(t, err, ErrMissingClaim)
+	require.Zero(t, got)
+}
+
+func TestInventoryForOwnerChecksV2ConflictsOnSelectedWorkloads(t *testing.T) {
+	legacy := fixtureDogu("legacy", "official/legacy", doguv3.DoguApiVersionV2)
+	first := fixtureDogu("first", "official/shared", doguv3.DoguApiVersionV2)
+	second := fixtureDogu("second", "official/shared", doguv3.DoguApiVersionV2)
+	work := fixtureDeployment(fixtureMeta("shared-app"), fixtureVolume("data", "first"))
+	work.Spec.Template.Labels = map[string]string{doguv2.DoguLabelName: "shared"}
+	discover := newDiscoveryFixture(t, legacy, first, second, work).discovery()
+
+	got, err := discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerDogu, "legacy")
+	require.NoError(t, err)
+	require.Equal(t, []Owner{{Type: OwnerDogu, Name: "legacy", Category: DoguV2}}, got.Owners)
+	require.Empty(t, got.Claims)
+
+	got, err = discover.InventoryForOwner(t.Context(), fixtureNamespace, OwnerDogu, "first")
+	require.ErrorIs(t, err, ErrConflictingOwnership)
+	require.Zero(t, got)
 }
 
 // TestDiscoverySkipsUnsupportedWorkloads verifies that a Job and a standalone
@@ -127,26 +180,23 @@ func TestDiscoverySkipsUnsupportedWorkloads(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, Workloads: []ClaimWorkload{}}}, inventory.Claims)
 	// Inventory needs the direct V2 PVC read and the two supported workload lists.
-	require.Len(t, f.builtIn.Actions(), 3)
-	for _, action := range f.builtIn.Actions() {
-		require.Contains(t, []string{"persistentvolumeclaims", "deployments", "statefulsets"}, action.GetResource().Resource)
-	}
+	require.ElementsMatch(t, []fixtureRead{
+		{"get", "persistentvolumeclaims"}, {"list", "deployments"}, {"list", "statefulsets"},
+	}, f.reads)
 
-	f.builtIn.ClearActions()
+	f.reads = nil
 	jobPod := fixturePod("job-pod", []metav1.OwnerReference{fixtureRef("batch/v1", "Job", job)}, volume)
 	selection, err := discover.ResolvePod(t.Context(), jobPod, DoguV2)
 	require.NoError(t, err)
 	require.Empty(t, selection.Volumes)
-	require.Empty(t, f.builtIn.Actions())
+	require.Empty(t, f.reads)
 
 	rsPod := fixturePod("standalone-pod", []metav1.OwnerReference{fixtureRef("apps/v1", "ReplicaSet", rs)}, volume)
 	selection, err = discover.ResolvePod(t.Context(), rsPod, DoguV2)
 	require.NoError(t, err)
 	require.Empty(t, selection.Volumes)
 	// A ReplicaSet must be read once to determine whether it belongs to a Deployment.
-	actions := f.builtIn.Actions()
-	require.Len(t, actions, 1)
-	require.True(t, actions[0].Matches("get", "replicasets"))
+	require.Equal(t, []fixtureRead{{"get", "replicasets"}}, f.reads)
 }
 
 func TestInventoryDoguListError(t *testing.T) {
@@ -166,7 +216,7 @@ func TestInventoryDoguListError(t *testing.T) {
 func TestInventoryCategorySelection(t *testing.T) {
 	t.Run("invalid input", func(t *testing.T) {
 		// Invalid scope and categories fail before Discovery needs any client.
-		discover := New(nil, nil)
+		discover := New(nil)
 		got, err := discover.Inventory(t.Context(), "")
 		require.ErrorContains(t, err, "requires a namespace")
 		require.Zero(t, got)
@@ -187,7 +237,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 		// Duplicate category input does not widen the scope or cause Kubernetes workload reads.
 		require.NoError(t, err)
 		require.Equal(t, Inventory{Owners: []Owner{}, Claims: []Claim{}}, got)
-		require.Empty(t, f.builtIn.Actions())
+		require.Empty(t, f.reads)
 	})
 
 	t.Run("invalid component", func(t *testing.T) {
@@ -266,7 +316,7 @@ func TestInventoryKubernetesReadFailures(t *testing.T) {
 			pod := fixturePod("legacy-pod", []metav1.OwnerReference{fixtureRef("apps/v1", "ReplicaSet", rs)}, fixtureVolume("data", "legacy"))
 			f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""), d, rs, pod, fixturePVC("legacy", nil))
 			denied := errors.New("Kubernetes read denied")
-			f.builtIn.PrependReactor(tc.verb, tc.resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, denied })
+			f.readErrors[fixtureRead{tc.verb, tc.resource}] = denied
 
 			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
 

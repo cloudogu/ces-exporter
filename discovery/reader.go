@@ -9,8 +9,6 @@ import (
 
 	doguv3api "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	corev1 "k8s.io/api/core/v1"
-	apps "k8s.io/client-go/kubernetes/typed/apps/v1"
-	core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -23,24 +21,15 @@ const (
 	statefulComponentLabel = "k8s.cloudogu.com/stateful-component"
 )
 
-// Kubernetes supplies clients for the built-in resources Discovery reads.
-type Kubernetes interface {
-	// AppsV1 supplies access to Deployments, StatefulSets, and ReplicaSets.
-	AppsV1() apps.AppsV1Interface
-	// CoreV1 supplies access to PVCs and Pods.
-	CoreV1() core.CoreV1Interface
+// New constructs a Discovery using the supplied resource reader.
+// The resource reader's scheme must register Dogu v3beta1, Component v1, apps/v1,
+// and core/v1.
+func New(resources client.Reader) *Reader {
+	return &Reader{resources: resources}
 }
 
-// New constructs a Discovery using the supplied Kubernetes and custom resource
-// readers. The custom resource reader's scheme must register Dogu v3beta1 and
-// Component v1.
-func New(kube Kubernetes, resources client.Reader) Discovery {
-	return &reader{kube: kube, resources: resources}
-}
-
-// reader runs read-only discovery against the supplied cluster clients.
-type reader struct {
-	kube      Kubernetes
+// Reader runs read-only discovery against the supplied resource reader.
+type Reader struct {
 	resources client.Reader
 }
 
@@ -95,7 +84,7 @@ func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidat
 		}
 	}
 	if selected[Component] {
-		components, err := q.ownersComponent(ctx, q.namespace)
+		components, err := q.ownersComponent(ctx, "")
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +102,7 @@ type doguResource struct {
 }
 
 // listDogus reads the fields needed to identify and classify Dogu CRs.
-func (r *reader) listDogus(ctx context.Context, namespace string) ([]doguResource, error) {
+func (r *Reader) listDogus(ctx context.Context, namespace string) ([]doguResource, error) {
 	var list doguv3api.DoguList
 	if err := r.resources.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("list Dogus using v3beta1 in namespace %q: %w", namespace, err)
@@ -140,7 +129,7 @@ func shortDoguName(name string) string {
 // Inventory collects eligible owners and claims. It looks up each V2 Dogu's
 // data PVC by the CR name, uses volumeStatus for V3, and follows labeled
 // workloads for Components. Read or validation errors discard the inventory.
-func (r *reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
+func (r *Reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
 		return Inventory{}, err
@@ -153,17 +142,61 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 	if err != nil {
 		return Inventory{}, err
 	}
+	return query.inventory(ctx, owners)
+}
+
+func (r *Reader) InventoryForOwner(ctx context.Context, namespace string, ownerType OwnerType, ownerName string) (Inventory, error) {
+	if namespace == "" {
+		return Inventory{}, fmt.Errorf("discovery requires a namespace")
+	}
+	if ownerName == "" {
+		return Inventory{}, fmt.Errorf("discovery requires an owner name")
+	}
+	query := r.newQuery(namespace)
+	switch ownerType {
+	case OwnerDogu:
+		dogus, err := r.listDogus(ctx, namespace)
+		if err != nil {
+			return Inventory{}, err
+		}
+		for _, owner := range query.ownersV3(dogus) {
+			if owner.Name == ownerName {
+				return query.inventory(ctx, []ownerCandidate{owner})
+			}
+		}
+		// Keep V2 candidates to detect ambiguous ownership of the requested
+		// Dogu's workloads, even when the ambiguity involves another Dogu.
+		query.v2Owners = query.ownersV2(dogus)
+		for _, owner := range query.v2Owners {
+			if owner.Name == ownerName {
+				query.v2Target = &owner
+				return query.inventory(ctx, []ownerCandidate{owner})
+			}
+		}
+	case OwnerComponent:
+		owners, err := query.ownersComponent(ctx, ownerName)
+		if err != nil {
+			return Inventory{}, err
+		}
+		return query.inventory(ctx, owners)
+	default:
+		return Inventory{}, fmt.Errorf("unknown discovery owner type %q", ownerType)
+	}
+	return query.inventory(ctx, nil)
+}
+
+func (q *query) inventory(ctx context.Context, owners []ownerCandidate) (Inventory, error) {
 	result := Inventory{Owners: make([]Owner, 0, len(owners)), Claims: []Claim{}}
 	for _, owner := range owners {
 		result.Owners = append(result.Owners, owner.Owner)
 		var err error
 		switch owner.Category {
 		case DoguV2:
-			err = query.collectV2Claims(ctx, owner)
+			err = q.collectV2Claims(ctx, owner)
 		case DoguV3:
-			err = query.collectV3Claims(ctx, owner, nil, nil)
+			err = q.collectV3Claims(ctx, owner, nil, nil)
 		case Component:
-			err = query.collectComponent(ctx, owner)
+			err = q.collectComponent(ctx, owner)
 		}
 		if err != nil {
 			return Inventory{}, err
@@ -175,18 +208,11 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	// Pod references enrich the inventory after the claims have been selected.
-	for _, claim := range query.claims {
-		if len(claim.Workloads) == 0 {
-			continue
-		}
-		if err := r.attachPods(ctx, namespace, query.claims, query.workloads); err != nil {
-			return Inventory{}, err
-		}
-		break
+	if err := q.reader.attachPods(ctx, q.namespace, q.claims, q.workloads); err != nil {
+		return Inventory{}, err
 	}
-	for _, name := range slices.Sorted(maps.Keys(query.claims)) {
-		claim := query.claims[name]
+	for _, name := range slices.Sorted(maps.Keys(q.claims)) {
+		claim := q.claims[name]
 		slices.SortFunc(claim.Workloads, func(a, b ClaimWorkload) int {
 			return compareWorkloadRefs(a.Workload, b.Workload)
 		})
@@ -199,7 +225,7 @@ func (r *reader) Inventory(ctx context.Context, namespace string, categories ...
 // its current Deployment or StatefulSet. Other pods yield an empty selection.
 // For V2 it matches the data PVC named by the Dogu CR. Read or validation
 // errors discard the selection.
-func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error) {
+func (r *Reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...Category) (PodSelection, error) {
 	selected, err := selectCategories(categories)
 	if err != nil {
 		return PodSelection{}, err
@@ -251,5 +277,18 @@ func (r *reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 			})
 		}
 	}
+
+	if len(result.Volumes) > 0 {
+		result.Workload = &work.ref
+		if work.ref.Kind == statefulSetKind {
+			ordinal, ok := claimOrdinal(pod.Name, work.ref.Name+"-")
+			if !ok {
+				return PodSelection{}, fmt.Errorf("failed to resolve oridinal for pod %q of StatefulSet %q", pod.Name, work.ref.Name)
+			}
+			result.Ordinal = &ordinal
+		}
+
+	}
+
 	return result, nil
 }

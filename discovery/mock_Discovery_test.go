@@ -128,6 +128,84 @@ func (_c *MockDiscovery_Inventory_Call) RunAndReturn(run func(ctx context.Contex
 	return _c
 }
 
+// InventoryForOwner provides a mock function for the type MockDiscovery
+func (_mock *MockDiscovery) InventoryForOwner(ctx context.Context, namespace string, ownerType OwnerType, ownerName string) (Inventory, error) {
+	ret := _mock.Called(ctx, namespace, ownerType, ownerName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for InventoryForOwner")
+	}
+
+	var r0 Inventory
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, OwnerType, string) (Inventory, error)); ok {
+		return returnFunc(ctx, namespace, ownerType, ownerName)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, OwnerType, string) Inventory); ok {
+		r0 = returnFunc(ctx, namespace, ownerType, ownerName)
+	} else {
+		r0 = ret.Get(0).(Inventory)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, OwnerType, string) error); ok {
+		r1 = returnFunc(ctx, namespace, ownerType, ownerName)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockDiscovery_InventoryForOwner_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'InventoryForOwner'
+type MockDiscovery_InventoryForOwner_Call struct {
+	*mock.Call
+}
+
+// InventoryForOwner is a helper method to define mock.On call
+//   - ctx context.Context
+//   - namespace string
+//   - ownerType OwnerType
+//   - ownerName string
+func (_e *MockDiscovery_Expecter) InventoryForOwner(ctx any, namespace any, ownerType any, ownerName any) *MockDiscovery_InventoryForOwner_Call {
+	return &MockDiscovery_InventoryForOwner_Call{Call: _e.mock.On("InventoryForOwner", ctx, namespace, ownerType, ownerName)}
+}
+
+func (_c *MockDiscovery_InventoryForOwner_Call) Run(run func(ctx context.Context, namespace string, ownerType OwnerType, ownerName string)) *MockDiscovery_InventoryForOwner_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 OwnerType
+		if args[2] != nil {
+			arg2 = args[2].(OwnerType)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *MockDiscovery_InventoryForOwner_Call) Return(inventory Inventory, err error) *MockDiscovery_InventoryForOwner_Call {
+	_c.Call.Return(inventory, err)
+	return _c
+}
+
+func (_c *MockDiscovery_InventoryForOwner_Call) RunAndReturn(run func(ctx context.Context, namespace string, ownerType OwnerType, ownerName string) (Inventory, error)) *MockDiscovery_InventoryForOwner_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ResolvePod provides a mock function for the type MockDiscovery
 func (_mock *MockDiscovery) ResolvePod(ctx context.Context, pod *v1.Pod, categories ...Category) (PodSelection, error) {
 	var tmpRet mock.Arguments

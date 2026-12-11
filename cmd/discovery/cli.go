@@ -13,10 +13,9 @@ import (
 	"github.com/cloudogu/ces-exporter/discovery"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes"
-	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -33,7 +32,7 @@ type options struct {
 }
 
 // Run executes one query through the public discovery library. It writes the
-// claims or pod volumes to stdout as JSON, YAML, or a table. Configuration,
+// claims or the pod selection to stdout as JSON, YAML, or a table. Configuration,
 // query, encoding, and write failures are returned to the caller.
 func Run(ctx context.Context, args []string, stdout io.Writer) error {
 	opts, err := parseOptions(args, stdout)
@@ -44,23 +43,24 @@ func Run(ctx context.Context, args []string, stdout io.Writer) error {
 		return fmt.Errorf("failed to parse cli options: %w", err)
 	}
 
-	client, core, namespace, err := clusterDiscovery(opts)
+	discover, resources, namespace, err := clusterDiscovery(opts)
 	if err != nil {
 		return fmt.Errorf("failed to create cluster discovery: %w", err)
 	}
 	if opts.podName != "" {
-		pod, err := core.Pods(namespace).Get(ctx, opts.podName, metav1.GetOptions{})
-		if err != nil {
+		var pod corev1.Pod
+		key := client.ObjectKey{Namespace: namespace, Name: opts.podName}
+		if err := resources.Get(ctx, key, &pod); err != nil {
 			return fmt.Errorf("get pod %q in namespace %q: %w", opts.podName, namespace, err)
 		}
-		result, err := client.ResolvePod(ctx, pod, opts.categories...)
+		result, err := discover.ResolvePod(ctx, &pod, opts.categories...)
 		if err != nil {
 			return fmt.Errorf("resolve pod %q in namespace %q: %w", pod.Name, namespace, err)
 		}
-		return writeResult(stdout, result.Volumes, opts.format, podVolumeRows)
+		return writeOutput(stdout, result, opts.format, podSelectionRows)
 	}
 
-	result, err := client.Inventory(ctx, namespace, opts.categories...)
+	result, err := discover.Inventory(ctx, namespace, opts.categories...)
 	if err != nil {
 		return fmt.Errorf("inventory namespace %q: %w", namespace, err)
 	}
@@ -124,9 +124,9 @@ func parseOptions(args []string, help io.Writer) (options, error) {
 	}
 }
 
-// clusterDiscovery resolves the kubeconfig context, constructs the cluster
-// clients, and supplies the kubeconfig namespace if none was specified.
-func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Interface, string, error) {
+// clusterDiscovery resolves the kubeconfig context, constructs the resource
+// reader, and supplies the kubeconfig namespace if none was specified.
+func clusterDiscovery(opts options) (discovery.Discovery, client.Reader, string, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	rules.ExplicitPath = opts.kubeconfig
 	config := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: opts.context})
@@ -141,12 +141,8 @@ func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Inter
 			return nil, nil, "", fmt.Errorf("resolve Kubernetes namespace: %w", err)
 		}
 	}
-	kube, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("create Kubernetes client: %w", err)
-	}
 	scheme := runtime.NewScheme()
-	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme)
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme)
 	if err := schemeBuilder.AddToScheme(scheme); err != nil {
 		return nil, nil, "", fmt.Errorf("register discovery resource types: %w", err)
 	}
@@ -154,7 +150,7 @@ func clusterDiscovery(opts options) (discovery.Discovery, coreclient.CoreV1Inter
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("create discovery resource client: %w", err)
 	}
-	return discovery.New(kube, resources), kube.CoreV1(), namespace, nil
+	return discovery.New(resources), resources, namespace, nil
 }
 
 // writeResult writes items in the validated format and uses tableRows for list
@@ -164,13 +160,17 @@ func writeResult[T any](stdout io.Writer, items []T, format string, tableRows fu
 	if items == nil {
 		items = []T{}
 	}
+	return writeOutput(stdout, items, format, tableRows)
+}
+
+func writeOutput[T any](stdout io.Writer, result T, format string, tableRows func(T) [][]string) error {
 	switch format {
 	case "list":
-		if err := writeTable(stdout, tableRows(items)); err != nil {
+		if err := writeTable(stdout, tableRows(result)); err != nil {
 			return fmt.Errorf("write discovery result: %w", err)
 		}
 	case "yaml":
-		data, err := yaml.Marshal(items)
+		data, err := yaml.Marshal(result)
 		if err != nil {
 			return fmt.Errorf("format discovery result: %w", err)
 		}
@@ -178,7 +178,7 @@ func writeResult[T any](stdout io.Writer, items []T, format string, tableRows fu
 			return fmt.Errorf("write discovery result: %w", err)
 		}
 	default:
-		if err := json.NewEncoder(stdout).Encode(items); err != nil {
+		if err := json.NewEncoder(stdout).Encode(result); err != nil {
 			return fmt.Errorf("write discovery result: %w", err)
 		}
 	}

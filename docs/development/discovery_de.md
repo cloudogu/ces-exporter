@@ -39,9 +39,11 @@ Die Discovery liest die Liste `status.volumeStatus` aus dem Dogu-Objekt.
 
 Fehlt ein direkt referenzierter PVC, überspringt die Discovery ihn. Ist eine StatefulSet-PVC-Vorlage mit `backup-scope` markiert und fehlt der PVC für ein gewünschtes Replikat, meldet die Discovery einen Fehler.
 
-## Namespace- und Pod-Abfrage
+## Namespace-, Owner- und Pod-Abfrage
 
 Die **Namespace-Abfrage** (`Inventory`) liefert die ausgewählten Dogus und Komponenten mit ihren PVCs. Mehrere Verwendungen desselben PVCs ergeben einen Inventareintrag mit den zugehörigen Workloads.
+
+Die **Owner-Abfrage** (`InventoryForOwner`) erwartet den Namespace, den Owner-Typ (`dogu` oder `component`) und den Namen des CRs (`metadata.name`). Sie ermittelt die PVCs und Workloads dieses Owners. Fehlt der Owner oder erfüllt er die Migrationskriterien nicht, ist das Inventar leer. Ein für die Migration geeigneter Owner erscheint auch ohne PVCs im Ergebnis.
 
 Die **Pod-Abfrage** (`ResolvePod`) liefert die ausgewählten PVCs eines konkreten Pods und ihre Volume-Namen aus `spec.volumes`. Sie berücksichtigt die aktuelle Workload-Beschreibung. Der Bibliothek kann der Pod auch übergeben werden, bevor Kubernetes ihn speichert.
 
@@ -78,7 +80,7 @@ go run ./cmd/discovery --context ces-test --namespace ecosystem --pod nexus-0
 
 ### Ausgabeformat
 
-Mit `--format` wählst du das Ausgabeformat für die Namespace- und die Pod-Abfrage. Ohne Angabe oder mit `--format json` gibt die CLI ein JSON-Array aus. `--format yaml` liefert dieselben Daten als YAML-Liste. `--format list` zeigt eine lesbare Tabelle mit Spaltenüberschriften. Die PVC-Tabelle enthält eine Zeile pro PVC und zugehörigem Workload. PVCs ohne Workload erhalten eine eigene Zeile. Die Pod-Tabelle enthält eine Zeile pro ausgewähltem Volume.
+Mit `--format` wählst du JSON (Standard), YAML oder eine Tabelle (`list`). In JSON und YAML liefert die Namespace-Abfrage eine Liste von PVCs. Die Pod-Abfrage liefert ein Objekt mit `volumes` und bei ausgewählten Volumes auch `workload`. Für StatefulSets kommt `ordinal` hinzu. Die PVC-Tabelle enthält eine Zeile pro PVC und zugehörigem Workload. PVCs ohne Workload erhalten eine eigene Zeile. Die Pod-Tabelle enthält eine Zeile pro ausgewähltem Volume mit Workload und Ordinalzahl.
 
 ```bash
 go run ./cmd/discovery --context ces-test --namespace ecosystem --category doguv3 --format list

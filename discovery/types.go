@@ -64,9 +64,11 @@ type ClaimWorkload struct {
 	PodNames        []string    `json:"podNames,omitempty"`
 }
 
-// PodSelection contains the selected mounts in the order of the pod's volumes.
+// PodSelection contains the workload and selected mounts in pod volume order.
 type PodSelection struct {
-	Volumes []PodVolume `json:"volumes"`
+	Workload *ResourceRef `json:"workload,omitempty"`
+	Ordinal  *int32       `json:"ordinal,omitempty"`
+	Volumes  []PodVolume  `json:"volumes"`
 }
 
 // PodVolume connects an entry from pod.spec.volumes to an inventory claim.
