@@ -38,11 +38,19 @@ func claimRows(claims []discovery.Claim) [][]string {
 	return rows
 }
 
-// podVolumeRows returns a header and one row per selected volume in pod order.
-func podVolumeRows(volumes []discovery.PodVolume) [][]string {
-	rows := [][]string{{"VOLUME", "PVC", "OWNER TYPE", "OWNER"}}
-	for _, volume := range volumes {
-		rows = append(rows, []string{volume.VolumeName, volume.PVCName, string(volume.OwnerType), volume.OwnerName})
+// podSelectionRows returns one row per selected volume in pod order.
+func podSelectionRows(selection discovery.PodSelection) [][]string {
+	workload := "-"
+	if selection.Workload != nil {
+		workload = selection.Workload.Kind + "/" + selection.Workload.Name
+	}
+	ordinal := "-"
+	if selection.Ordinal != nil {
+		ordinal = strconv.Itoa(int(*selection.Ordinal))
+	}
+	rows := [][]string{{"VOLUME", "PVC", "OWNER TYPE", "OWNER", "WORKLOAD", "ORDINAL"}}
+	for _, volume := range selection.Volumes {
+		rows = append(rows, []string{volume.VolumeName, volume.PVCName, string(volume.OwnerType), volume.OwnerName, workload, ordinal})
 	}
 	return rows
 }

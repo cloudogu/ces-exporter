@@ -23,25 +23,57 @@ func (*query) ownersV2(dogus []doguResource) []ownerCandidate {
 	return owners
 }
 
-// collectV2DataPVC adds the legacy data PVC named by the V2 Dogu CR, as in
-// Dogu.GetDataPVC. It uses ctx to read the PVC. A Dogu can have no persistent
-// data. A current workload reference to an absent data PVC is checked
-// separately during collection.
-// Read errors, conflicting ownership, and block mode abort the inventory.
-func (q *query) collectV2DataPVC(ctx context.Context, owner ownerCandidate) error {
+// collectV2Claims reads one Dogu's data PVC and associates its workloads.
+func (q *query) collectV2Claims(ctx context.Context, owner ownerCandidate) error {
 	pvc, err := q.getPVC(ctx, owner.Name)
 	if err != nil {
 		return fmt.Errorf("read data PVC for V2 Dogu %q: %w", owner.Name, err)
 	}
-	if pvc == nil {
-		return nil
+	// A Dogu can have no data PVC. A current workload mount makes it required.
+	if pvc != nil {
+		if err := owner.validateClaimLabels(pvc); err != nil {
+			return err
+		}
+		key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
+		if _, err := q.inventoryClaim(key, pvc); err != nil {
+			return err
+		}
 	}
-	if err := owner.validateClaimLabels(pvc); err != nil {
+	if q.v2Workloads == nil {
+		if err := q.loadV2Workloads(ctx); err != nil {
+			return err
+		}
+	}
+	for _, work := range q.v2Workloads[owner.Owner] {
+		if err := q.collectWorkloadClaims(ctx, owner, work, nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// loadV2Workloads indexes the shared workload list and checks for ambiguous owners.
+func (q *query) loadV2Workloads(ctx context.Context) error {
+	workloads, err := q.reader.listWorkloads(ctx, q.namespace, "")
+	if err != nil {
 		return err
 	}
-	key := ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc.Name}
-	_, err = q.inventoryClaim(key, pvc)
-	return err
+	byOwner := make(map[Owner][]workload, len(q.v2Owners))
+	for _, work := range workloads {
+		if !hasClaimVolumes(work.template.Spec.Volumes) || (q.v2Target != nil && !q.v2Target.ownsV2Workload(work)) {
+			continue
+		}
+		for _, owner := range q.v2Owners {
+			if owner.ownsV2Workload(work) {
+				if err := q.recordWorkload(owner.Owner, work); err != nil {
+					return err
+				}
+				byOwner[owner.Owner] = append(byOwner[owner.Owner], work)
+			}
+		}
+	}
+	q.v2Workloads = byOwner
+	return nil
 }
 
 // ownsV2Workload checks legacy dogu labels and references to a V2 Dogu CR.

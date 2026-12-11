@@ -1,100 +1,118 @@
 package discovery
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
-	componentclient "github.com/cloudogu/k8s-component-lib/client"
-	doguv2 "github.com/cloudogu/k8s-dogu-lib/v3/api/v2"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	dogufake "github.com/cloudogu/k8s-dogu-lib/v3/client/fake"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // fixtureNamespace is the namespace used by the default objects and queries.
 const fixtureNamespace = "ces"
 
-// discoveryFixture holds isolated fake API stores and the Kubernetes boundary mock.
-// Set componentErr or add fake client reactors before starting a query to inject read errors.
+// discoveryFixture wraps a fake resource reader and records reads.
+// Set a read error before starting a query to inject failures.
 type discoveryFixture struct {
-	t            *testing.T
-	kube         *MockKubernetes
-	builtIn      *kubefake.Clientset
-	dogus        *dogufake.Clientset
-	components   []componentv1.Component
-	componentErr error
+	client.Reader
+	t                 *testing.T
+	doguListCalls     int
+	doguErr           error
+	componentErr      error
+	scheme            *runtime.Scheme
+	reads             []fixtureRead
+	readErrors        map[fixtureRead]error
+	workloadSelectors []string
 }
 
-// newDiscoveryFixture seeds the appropriate API stores with the supplied objects.
-// Kubernetes clients are mocked at the Discovery boundary and backed by in-memory typed clients.
+type fixtureRead struct {
+	verb, resource string
+}
+
+// newDiscoveryFixture seeds the fake resource reader with the supplied objects.
 func newDiscoveryFixture(t *testing.T, objects ...runtime.Object) *discoveryFixture {
 	t.Helper()
-	f := &discoveryFixture{t: t, kube: NewMockKubernetes(t)}
-	var builtIn, dogus []runtime.Object
-	for _, obj := range objects {
-		switch obj := obj.(type) {
-		case *doguv2.Dogu, *doguv3.Dogu:
-			dogus = append(dogus, obj)
-		case *componentv1.Component:
-			f.components = append(f.components, *obj.DeepCopy())
-		default:
-			builtIn = append(builtIn, obj)
-		}
-	}
-	f.builtIn = kubefake.NewSimpleClientset(builtIn...)
-	f.dogus = dogufake.NewSimpleClientset(dogus...)
+	f := &discoveryFixture{t: t, readErrors: make(map[fixtureRead]error)}
+	f.scheme = runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, corev1.AddToScheme, batchv1.AddToScheme)
+	require.NoError(t, schemeBuilder.AddToScheme(f.scheme))
+	f.Reader = fake.NewClientBuilder().
+		WithScheme(f.scheme).
+		WithRuntimeObjects(objects...).
+		WithIndex(&componentv1.Component{}, "metadata.name", func(obj client.Object) []string {
+			return []string{obj.GetName()}
+		}).
+		Build()
 	return f
 }
 
-// discovery connects the fixture's Apps, Core, Dogu and Component clients
-// to a Discovery that the test can query.
 func (f *discoveryFixture) discovery() Discovery {
-	f.kube.EXPECT().AppsV1().Return(f.builtIn.AppsV1()).Maybe()
-	f.kube.EXPECT().CoreV1().Return(f.builtIn.CoreV1()).Maybe()
-	return New(f.kube, f.dogus, f)
+	return New(f)
 }
 
-// Components supplies the namespace-scoped Component client used by discovery.
-// The embedded interface on the returned client leaves unrelated API methods unused.
-func (f *discoveryFixture) Components(namespace string) componentclient.ComponentInterface {
-	return &fixtureComponentClient{fixture: f, namespace: namespace}
-}
-
-// fixtureComponentClient exposes only the Component read used by Discovery.
-type fixtureComponentClient struct {
-	componentclient.ComponentInterface
-	fixture   *discoveryFixture
-	namespace string
-}
-
-// List checks the migration selector and returns the fixture's response for this
-// namespace. Objects with a mismatched eligibility label can model a stale API response.
-func (c *fixtureComponentClient) List(_ context.Context, options metav1.ListOptions) (*componentv1.ComponentList, error) {
-	c.fixture.t.Helper()
-	require.Equal(c.fixture.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector)
-	if c.fixture.componentErr != nil {
-		return nil, c.fixture.componentErr
+func (f *discoveryFixture) recordRead(verb string, obj runtime.Object) error {
+	f.t.Helper()
+	gk, err := apiutil.GVKForObject(obj, f.scheme)
+	require.NoError(f.t, err)
+	if verb == "list" {
+		gk.Kind = strings.TrimSuffix(gk.Kind, "List")
 	}
-	list := &componentv1.ComponentList{}
-	for _, component := range c.fixture.components {
-		if component.Namespace == c.namespace {
-			list.Items = append(list.Items, *component.DeepCopy())
+	resource, _ := meta.UnsafeGuessKindToResource(gk)
+	read := fixtureRead{verb, resource.Resource}
+	f.reads = append(f.reads, read)
+	return f.readErrors[read]
+}
+
+func (f *discoveryFixture) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := f.recordRead("get", obj); err != nil {
+		return err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// List records Dogu reads and checks the Component migration selector.
+func (f *discoveryFixture) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	f.t.Helper()
+	switch list.(type) {
+	case *doguv3.DoguList:
+		f.doguListCalls++
+		if f.doguErr != nil {
+			return f.doguErr
+		}
+	case *componentv1.ComponentList:
+		options := (&client.ListOptions{}).ApplyOptions(opts)
+		require.NotNil(f.t, options.LabelSelector)
+		require.Equal(f.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector.String())
+		if f.componentErr != nil {
+			return f.componentErr
+		}
+	default:
+		switch list.(type) {
+		case *appsv1.DeploymentList, *appsv1.StatefulSetList:
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			if options.LabelSelector != nil {
+				f.workloadSelectors = append(f.workloadSelectors, options.LabelSelector.String())
+			}
+		}
+		if err := f.recordRead("list", list); err != nil {
+			return err
 		}
 	}
-	return list, nil
+	return f.Reader.List(ctx, list, opts...)
 }
 
 // fixtureMeta returns fresh namespaced metadata with a predictable, nonempty UID.
@@ -107,11 +125,6 @@ func fixtureMeta(name string) metav1.ObjectMeta {
 // Pass an empty version to model a Dogu that uses the default V2 semantics.
 func fixtureDogu(name, qualifiedName string, version doguv3.DoguApiVersion) *doguv3.Dogu {
 	return &doguv3.Dogu{ObjectMeta: fixtureMeta(name), Spec: doguv3.DoguSpec{Name: qualifiedName, DoguApiVersion: version}}
-}
-
-// fixtureLegacyDogu creates a Dogu available from the legacy API endpoint.
-func fixtureLegacyDogu(name, qualifiedName string) *doguv2.Dogu {
-	return &doguv2.Dogu{ObjectMeta: fixtureMeta(name), Spec: doguv2.DoguSpec{Name: qualifiedName}}
 }
 
 // fixtureComponent creates a Component with independent CR, release and deployment
@@ -176,36 +189,12 @@ func fixtureReplicaSet(meta metav1.ObjectMeta, volumes ...corev1.Volume) *appsv1
 	return &appsv1.ReplicaSet{ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Template: fixtureTemplate(volumes...)}}
 }
 
-// fixtureReleaseAnnotations returns Helm metadata for a release in the fixture namespace.
-func fixtureReleaseAnnotations(release string) map[string]string {
-	return map[string]string{helmReleaseName: release, helmReleaseNamespace: fixtureNamespace}
-}
-
-// fixtureHelmSecret encodes a release in the same format as Helm Secret storage.
-// Revision, stored status, namespace and manifest can be varied independently.
-func fixtureHelmSecret(t *testing.T, name, namespace string, revision int, status, manifest string) *corev1.Secret {
-	t.Helper()
-	secret := &corev1.Secret{
-		ObjectMeta: fixtureMeta("sh.helm.release.v1." + name + ".v" + strconv.Itoa(revision)),
-		Type:       helmSecretType,
+func fixtureVolumeStatus(claim, kind, workload string) doguv3.VolumeStatus {
+	return doguv3.VolumeStatus{
+		ClaimName: claim,
+		State:     doguv3.VolumeStatusStateResizeFailed,
+		MountedBy: []corev1.TypedLocalObjectReference{
+			{APIGroup: ptr.To(appsv1.GroupName), Kind: kind, Name: workload},
+		},
 	}
-	secret.Labels = map[string]string{"owner": "helm", "name": name, "status": "deployed", "version": strconv.Itoa(revision)}
-	payload := map[string]any{"name": name, "namespace": namespace, "info": map[string]string{"status": status}, "manifest": manifest}
-	data, err := json.Marshal(payload)
-	require.NoError(t, err)
-	secret.Data = map[string][]byte{"release": fixtureHelmPayload(t, data)}
-	return secret
-}
-
-// fixtureHelmPayload compresses arbitrary release bytes so tests can model bad JSON
-// independently of the compression and base64 layers.
-func fixtureHelmPayload(t *testing.T, data []byte) []byte {
-	t.Helper()
-	// Secret.Data already represents the outer Kubernetes decoding. Encode only Helm's inner payload here.
-	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	_, err := writer.Write(data)
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-	return []byte(base64.StdEncoding.EncodeToString(compressed.Bytes()))
 }

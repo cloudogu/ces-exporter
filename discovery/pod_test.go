@@ -11,7 +11,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	k8stesting "k8s.io/client-go/testing"
 )
 
 // TestResolvePodCurrentDeployment verifies rollout behavior and preserves the
@@ -33,6 +32,8 @@ func TestResolvePodCurrentDeployment(t *testing.T) {
 
 	// A pod without an API record still resolves, and unrelated volumes are omitted.
 	require.NoError(t, err)
+	require.Equal(t, &ResourceRef{Kind: deploymentKind, Name: "legacy"}, got.Workload)
+	require.Nil(t, got.Ordinal)
 	require.Equal(t, []PodVolume{
 		{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, VolumeName: "data-first"},
 		{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, VolumeName: "data-second"},
@@ -52,10 +53,11 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 		wantError error
 		wantMount bool
 	}{
-		{name: "own ordinal only", podName: "store-3", claimName: "data-store-3", pvc: true, wantMount: true},
-		{name: "noncanonical ordinal", podName: "store-03", claimName: "data-store-03", pvc: true},
-		{name: "another ordinal mounted", podName: "store-3", claimName: "data-store-4", pvc: true},
+		{name: "V3 status claim", podName: "store-3", claimName: "data-store-3", pvc: true, wantMount: true},
+		{name: "V3 claim outside volume status", podName: "store-3", claimName: "data-store-4", pvc: true},
 		{name: "expected claim missing", podName: "store-3", claimName: "data-store-3", wantError: ErrMissingClaim},
+		{name: "noncanonical ordinal", podName: "store-03", claimName: "data-store-03", component: true, pvc: true},
+		{name: "another ordinal mounted", podName: "store-3", claimName: "data-store-4", component: true, pvc: true},
 		{name: "unmarked component template absent", podName: "store-3", claimName: "data-store-3", component: true},
 		{name: "marked component template absent", podName: "store-3", claimName: "data-store-3", component: true, marker: true, wantError: ErrMissingClaim},
 	} {
@@ -66,9 +68,10 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 				template.Labels = map[string]string{backupScopeLabel: "backup"}
 			}
 			set := fixtureStatefulSet(fixtureMeta("store"), 3, 5, *template)
-			var owner runtime.Object = fixtureDogu("owner", "official/store", doguv3.DoguApiVersionV3)
+			dogu := fixtureDogu("owner", "official/store", doguv3.DoguApiVersionV3)
+			dogu.Status.VolumeStatus = []doguv3.VolumeStatus{fixtureVolumeStatus("data-store-3", statefulSetKind, set.Name)}
+			var owner runtime.Object = dogu
 			category := DoguV3
-			set.Labels = map[string]string{doguNameLabel: "store"}
 			if tc.component {
 				owner = fixtureComponent("owner", "store", "", true)
 				category = Component
@@ -76,24 +79,29 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 			}
 			objects := []runtime.Object{owner, set}
 			if tc.pvc {
-				objects = append(objects, fixturePVC(tc.claimName, nil))
+				objects = append(objects, fixturePVC(tc.claimName, map[string]string{backupScopeLabel: ""}))
 			}
 			pod := fixturePod(tc.podName, []metav1.OwnerReference{fixtureRef("apps/v1", "StatefulSet", set)}, fixtureVolume("data", tc.claimName))
 			f := newDiscoveryFixture(t, objects...)
 
 			got, err := f.discovery().ResolvePod(t.Context(), pod, category)
 
-			// A qualifying mount matches both the current template and the pod's canonical ordinal.
+			// V3 uses volume status and Components use the current template and ordinal.
 			switch {
 			case tc.wantError != nil:
 				require.ErrorIs(t, err, tc.wantError)
 				require.Zero(t, got)
 			case tc.wantMount:
 				require.NoError(t, err)
+				require.Equal(t, &ResourceRef{Kind: statefulSetKind, Name: "store"}, got.Workload)
+				require.NotNil(t, got.Ordinal)
+				require.Equal(t, int32(3), *got.Ordinal)
 				require.Equal(t, []PodVolume{{ClaimKey: ClaimKey{OwnerDogu, "owner", tc.claimName}, VolumeName: "data"}}, got.Volumes)
 			default:
 				require.NoError(t, err)
 				require.Empty(t, got.Volumes)
+				require.Nil(t, got.Workload)
+				require.Nil(t, got.Ordinal)
 			}
 		})
 	}
@@ -104,7 +112,7 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 func TestResolvePodValidatesInputAndIgnoresUnmanagedVolumes(t *testing.T) {
 	t.Run("bad input and no claims", func(t *testing.T) {
 		// These requests cannot need a Kubernetes client.
-		discover := New(nil, nil, nil)
+		discover := New(nil)
 		got, err := discover.ResolvePod(t.Context(), nil)
 		require.ErrorContains(t, err, "pod with a namespace")
 		require.Zero(t, got)
@@ -140,7 +148,7 @@ func TestResolvePodValidatesInputAndIgnoresUnmanagedVolumes(t *testing.T) {
 			got, err := f.discovery().ResolvePod(t.Context(), pod)
 			require.NoError(t, err)
 			require.Empty(t, got.Volumes)
-			require.Empty(t, f.dogus.Actions())
+			require.Zero(t, f.doguListCalls)
 		})
 	}
 }
@@ -185,7 +193,7 @@ func TestResolvePodControllerFailures(t *testing.T) {
 			}
 			f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""), set, deploy, rs)
 			if !tc.mismatch {
-				f.builtIn.PrependReactor("get", tc.resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, denied })
+				f.readErrors[fixtureRead{"get", tc.resource}] = denied
 			}
 
 			got, err := f.discovery().ResolvePod(t.Context(), pod, DoguV2)
