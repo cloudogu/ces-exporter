@@ -21,7 +21,7 @@ func main() {
 	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -33,8 +33,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	kubeContext := flags.String("context", "", "Kubeconfig context (default is the current context)")
 	namespace := flags.String("namespace", "", "Namespace (default comes from the context)")
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: exportmode [options] <true|false|none|restart>")
-		fmt.Fprintln(stderr, "Set or delete the webhook's export mode using kubectl, or delete the Pods selected by discovery with restart.")
+		_, _ = fmt.Fprintln(stderr, "Usage: exportmode [options] <true|false|none|restart>")
+		_, _ = fmt.Fprintln(stderr, "Set or delete the webhook's export mode using kubectl, or delete the Pods selected by discovery with restart.")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
