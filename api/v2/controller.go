@@ -13,6 +13,7 @@ import (
 
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
@@ -23,24 +24,40 @@ import (
 // kindStatefulSet is the workload kind whose replicas own separate claims.
 const kindStatefulSet = "StatefulSet"
 
-// Controller serves the inventory of the migration sources in one namespace.
-type Controller struct {
-	namespace string
-	discovery discovery.Discovery
-	crs       client.Reader
+// exportModeReader reports whether the webhook export mode is ready.
+type exportModeReader interface {
+	Status(ctx context.Context) (export.ModeStatus, error)
 }
 
-// NewController creates the v2 API for the given namespace. Discovery selects
-// the owners and claims; crs reads the owners' Dogu and Component CRs for
-// their versions, so its scheme must know these types.
-func NewController(namespace string, discover discovery.Discovery, crs client.Reader) *Controller {
-	return &Controller{namespace: namespace, discovery: discover, crs: crs}
+// Controller serves the inventory of the migration sources in one namespace.
+type Controller struct {
+	namespace        string
+	discovery        discovery.Discovery
+	crs              client.Reader
+	exportModeReader exportModeReader
+}
+
+// NewController creates the v2 API for the given namespace.
+func NewController(namespace string, discover discovery.Discovery, crs client.Reader, mode exportModeReader) *Controller {
+	return &Controller{namespace: namespace, discovery: discover, crs: crs, exportModeReader: mode}
 }
 
 // Register adds the v2 routes to mux, each wrapped by auth.
 func (c *Controller) Register(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc) {
 	mux.HandleFunc("GET /v2/resources", auth(c.GetResources))
+	mux.HandleFunc("GET /v2/export/mode", auth(c.GetExportMode))
 	mux.HandleFunc("GET /v2/export/{ownerType}/{ownerName}", auth(c.GetOwnerExports))
+}
+
+// GetExportMode reports whether the export mode is ready and, if not, why.
+func (c *Controller) GetExportMode(w http.ResponseWriter, r *http.Request) {
+	status, err := c.exportModeReader.Status(r.Context())
+	if err != nil {
+		core.InternalServerErrorResponse(w, err)
+		return
+	}
+
+	core.JSON(w, http.StatusOK, status)
 }
 
 // resource is an entry of GET /v2/resources.
@@ -158,7 +175,7 @@ func (c *Controller) GetOwnerExports(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var exports []claimExport
+	exports := make([]claimExport, 0, len(inventory.Claims))
 	for _, claim := range inventory.Claims {
 		if len(claim.Workloads) == 0 {
 			core.ErrorResponse(w, http.StatusConflict, fmt.Sprintf("no workload exports PVC %q of %s %q", claim.PVCName, claim.OwnerType, claim.OwnerName))

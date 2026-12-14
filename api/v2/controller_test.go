@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -80,7 +79,7 @@ func (f apiFixture) serve(t *testing.T, method, target string) *httptest.Respons
 	require.NoError(t, doguv3.AddToScheme(scheme))
 	require.NoError(t, componentv1.AddToScheme(scheme))
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(f.crs...)
-	controller := NewController(testNamespace, f.discovery, builder.Build())
+	controller := NewController(testNamespace, f.discovery, builder.Build(), nil)
 	mux := http.NewServeMux()
 	controller.Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
 	rr := httptest.NewRecorder()
@@ -90,13 +89,13 @@ func (f apiFixture) serve(t *testing.T, method, target string) *httptest.Respons
 
 func v3Dogu(name, version string, api doguv3.DoguApiVersion) *doguv3.Dogu {
 	return &doguv3.Dogu{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
-		Spec:       doguv3.DoguSpec{Name: "official/" + name, Version: version, DoguApiVersion: api},
+		Name: name, Namespace: testNamespace,
+		Spec: doguv3.DoguSpec{Name: "official/" + name, Version: version, DoguApiVersion: api},
 	}
 }
 
 func component(name, version string) *componentv1.Component {
-	c := &componentv1.Component{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
+	c := &componentv1.Component{Name: name, Namespace: testNamespace}
 	c.Spec.Version = version
 	return c
 }
@@ -139,7 +138,7 @@ var nexus = discovery.Owner{Type: discovery.OwnerDogu, Name: "nexus", Category: 
 
 func nexusClaim(pvc string, workloads ...discovery.ClaimWorkload) discovery.Claim {
 	return discovery.Claim{
-		ClaimKey:  discovery.ClaimKey{OwnerType: discovery.OwnerDogu, OwnerName: "nexus", PVCName: pvc},
+		OwnerType: discovery.OwnerDogu, OwnerName: "nexus", PVCName: pvc,
 		Workloads: workloads,
 	}
 }
@@ -200,7 +199,7 @@ func TestGetOwnerExports(t *testing.T) {
 	t.Run("claim without a source workload is a conflict", func(t *testing.T) {
 		f := apiFixture{discovery: fakeDiscovery{inventory: discovery.Inventory{
 			Owners: []discovery.Owner{{Type: discovery.OwnerDogu, Name: "redmine", Category: discovery.DoguV2}},
-			Claims: []discovery.Claim{{ClaimKey: discovery.ClaimKey{OwnerType: discovery.OwnerDogu, OwnerName: "redmine", PVCName: "redmine"}}},
+			Claims: []discovery.Claim{{OwnerType: discovery.OwnerDogu, OwnerName: "redmine", PVCName: "redmine"}},
 		}}}
 
 		rr := f.serve(t, http.MethodGet, "/v2/export/dogu/redmine")

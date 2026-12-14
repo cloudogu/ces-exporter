@@ -164,6 +164,38 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v2/export/mode:
+    get:
+      summary: Reports whether the export mode is ready
+      description: |
+        Reports `active` only when the export mode is enabled with `exportMode: "true"` in the ConfigMap
+        `ces-exporter-webhook-config`, discovery finds all migration PVCs without error, no workload that uses a
+        migration PVC is scaled to zero, every such workload runs its desired Pods, and each of these Pods is Ready
+        with an injected exporter sidecar. Otherwise it reports `inactive` and names the first reason. The ConfigMap
+        alone does not make the mode active.
+      tags: [ Export v2 ]
+      responses:
+        "200":
+          description: The readiness of the export mode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportModeStatus"
+              examples:
+                active:
+                  value:
+                    state: active
+                inactive:
+                  value:
+                    state: inactive
+                    reason: export Pod "nexus-1" is not Ready
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - Classic instances do not offer the v2 API
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /v2/export/{ownerType}/{ownerName}:
     get:
       summary: Lists the migration PVCs of a dogu or component with their export endpoints
@@ -342,6 +374,16 @@ components:
             message: "Unauthoorized access message"
 
   schemas:
+    ExportModeStatus:
+      type: object
+      properties:
+        state:
+          type: string
+          enum: [ active, inactive ]
+        reason:
+          type: string
+          description: The first reason why the export mode is not ready; only set when `state` is `inactive`
+      required: [ state ]
     Resource:
       type: object
       properties:

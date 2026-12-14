@@ -45,13 +45,15 @@ func (r *PodRestarter) restart(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("discover export Pods: %w", err)
 	}
+
+	// Check the desired replica count even if Pods are still terminating.
+	if sErr := scaledToZero(inventory); sErr != nil {
+		return sErr
+	}
+
 	selected := make(map[string]bool)
 	for _, claim := range inventory.Claims {
 		for _, workload := range claim.Workloads {
-			// Check the desired replica count even if Pods are still terminating.
-			if workload.DesiredReplicas == 0 {
-				return fmt.Errorf("%s %q is scaled to zero replicas but uses migration PVC %q", workload.Workload.Kind, workload.Workload.Name, claim.PVCName)
-			}
 			for _, name := range workload.PodNames {
 				selected[name] = true
 			}
@@ -135,6 +137,19 @@ func (r *PodRestarter) replace(ctx context.Context, pod *corev1.Pod) error {
 	})
 	if err != nil {
 		return fmt.Errorf("wait for Ready replacement with export sidecar for Pod %q: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// scaledToZero reports the first workload that is scaled to zero replicas
+// while it uses a migration PVC. Its data cannot be exported.
+func scaledToZero(inventory discovery.Inventory) error {
+	for _, claim := range inventory.Claims {
+		for _, workload := range claim.Workloads {
+			if workload.DesiredReplicas == 0 {
+				return fmt.Errorf("%s %q is scaled to zero replicas but uses migration PVC %q", workload.Workload.Kind, workload.Workload.Name, claim.PVCName)
+			}
+		}
 	}
 	return nil
 }
