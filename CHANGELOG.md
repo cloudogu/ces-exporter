@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 - [#74] add discovery for getting pvc for doguV2, doguV3 and labeled components
+- [#77] add v2 exporter API routes `GET /v2/resources` and `GET /v2/export/{ownerType}/{ownerName}` for Multinode instances
 
 ## [v3.1.1] - 2026-11-10
 

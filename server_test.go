@@ -26,7 +26,7 @@ func Test_createServer(t *testing.T) {
 			return &rest.Config{}, nil
 		}
 
-		conf := core.Configuration{BasePath: "/ces-exporter"}
+		conf := core.Configuration{BasePath: "/ces-exporter", ApiKey: "test-api-key"}
 		cl := newMockKubernetesClient(t)
 		cv1 := newMockCorev1Interface(t)
 		cl.EXPECT().CoreV1().Return(cv1)
@@ -61,6 +61,12 @@ func Test_createServer(t *testing.T) {
 		router.ServeHTTP(rr, req)
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Equal(t, "healthy", rr.Body.String())
+
+		for _, target := range []string{"/ces-exporter/v2/resources", "/ces-exporter/v2/export/dogu/nexus"} {
+			rr = httptest.NewRecorder()
+			router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, target, nil))
+			require.Equal(t, http.StatusUnauthorized, rr.Code, "v2 route %s must require the API key", target)
+		}
 	})
 
 	t.Run("for classic", func(t *testing.T) {
@@ -83,6 +89,10 @@ func Test_createServer(t *testing.T) {
 		router.ServeHTTP(rr, req)
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Equal(t, "healthy", rr.Body.String())
+
+		rr = httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/ces-exporter/v2/resources", nil))
+		require.Equal(t, http.StatusNotFound, rr.Code, "classic sources do not offer the v2 API")
 
 		err = os.Unsetenv(fqdnEnv)
 		require.NoError(t, err)

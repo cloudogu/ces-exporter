@@ -48,6 +48,12 @@ type controllerProvider interface {
 	createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller)
 }
 
+// v2RouteProvider is implemented by providers that serve the second
+// generation of the exporter API.
+type v2RouteProvider interface {
+	registerV2Routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc)
+}
+
 // server runs the exporter HTTP API and optional HTTPS admission endpoint.
 type server struct {
 	config             *core.Configuration
@@ -151,6 +157,10 @@ func (s *server) createEndpoints(ctx context.Context) http.Handler {
 
 	rootHandler.HandleFunc("GET /maintenance/mode", authMiddleware(maintenanceModeController.GetMaintenanceMode))
 	rootHandler.HandleFunc("POST /maintenance/mode", authMiddleware(maintenanceModeController.SetMaintenanceMode))
+
+	if v2, ok := s.controllerProvider.(v2RouteProvider); ok {
+		v2.registerV2Routes(rootHandler, authMiddleware)
+	}
 
 	router := http.NewServeMux()
 	router.Handle(fmt.Sprintf("%s/", s.config.BasePath), http.StripPrefix(s.config.BasePath, rootHandler))

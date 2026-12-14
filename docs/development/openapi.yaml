@@ -125,6 +125,122 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v2/resources:
+    get:
+      summary: Lists the migration sources of a Multinode instance
+      description: |
+        Second generation of the exporter API. Lists V2 dogus, V3 dogus and the platform
+        components labeled `k8s.cloudogu.com/stateful-component: "true"`, each with the version from its CR.
+        Only Multinode instances offer the v2 routes, Classic instances answer them with 404.
+      tags: [ Export v2 ]
+      responses:
+        "200":
+          description: The migration sources
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Resource"
+              example:
+                - ownerType: dogu
+                  ownerName: nexus
+                  category: doguv3
+                  version: 3.96.4-2
+                - ownerType: dogu
+                  ownerName: redmine
+                  category: doguv2
+                  version: 6.0.6-1
+                - ownerType: component
+                  ownerName: k8s-lop-idp
+                  category: component
+                  version: 1.2.0
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - Classic instances do not offer the v2 API
+        "409":
+          $ref: "#/components/responses/InventoryConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v2/export/{ownerType}/{ownerName}:
+    get:
+      summary: Lists the migration PVCs of a dogu or component with their export endpoints
+      description: |
+        Returns one entry per migration PVC of the owner. Each entry names the endpoint that exports the PVC
+        and the directory that holds its data in the exporter sidecar. Several PVCs of the same source Pod share
+        one endpoint. The endpoint ID is derived from the source workload on every request and stays stable
+        across Pod replacements: `deployment.<name>` for all replicas of a Deployment, `statefulset.<name>.<ordinal>`
+        for one StatefulSet replica. The list is available whether the export mode is active or not. Only the requested
+        owner is checked: a problem that concerns only other owners does not fail the request.
+      tags: [ Export v2 ]
+      parameters:
+        - in: path
+          name: ownerType
+          schema:
+            type: string
+            enum: [ dogu, component ]
+          required: true
+        - in: path
+          name: ownerName
+          schema:
+            type: string
+          required: true
+          description: metadata.name of the Dogu or Component CR
+      responses:
+        "200":
+          description: The migration PVCs of the owner; an empty list if it has none
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClaimExport"
+              example:
+                - ownerType: dogu
+                  ownerName: nexus
+                  pvcName: data-nexus-0
+                  workload:
+                    kind: StatefulSet
+                    name: nexus
+                  ordinal: 0
+                  endpointId: statefulset.nexus.0
+                  sourcePath: /export/data-nexus-0
+                - ownerType: dogu
+                  ownerName: nexus
+                  pvcName: data-nexus-postgresql-0
+                  workload:
+                    kind: StatefulSet
+                    name: nexus-postgresql
+                  ordinal: 0
+                  endpointId: statefulset.nexus-postgresql.0
+                  sourcePath: /export/data-nexus-postgresql-0
+        "400":
+          description: Bad Request - ownerType is neither dogu nor component
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 400
+                message: 'ownerType must be "dogu" or "component", got "helmchart"'
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - the owner is not a migration source, or the instance is Classic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 404
+                message: 'dogu "nexus" is not a migration source'
+        "409":
+          $ref: "#/components/responses/InventoryConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /maintenance/mode:
     get:
       summary: Gets whether the maintenance-mode is active in this ecosystem instance
@@ -204,6 +320,17 @@ components:
           example:
             code: 500
             message: "Error message for internale error"
+    InventoryConflict:
+      description: |
+        Conflict - a migration PVC cannot be assigned: an expected PVC is missing, ownership
+        is contradictory, a PVC uses volume mode Block, or no workload exports a PVC
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: 409
+            message: 'no workload exports PVC "redmine" of dogu "redmine"'
     Unauthorized:
       description: Unauthorized
       content:
@@ -215,6 +342,51 @@ components:
             message: "Unauthoorized access message"
 
   schemas:
+    Resource:
+      type: object
+      properties:
+        ownerType:
+          type: string
+          enum: [ dogu, component ]
+        ownerName:
+          type: string
+          description: metadata.name of the Dogu or Component CR
+        category:
+          type: string
+          enum: [ doguv2, doguv3, component ]
+        version:
+          type: string
+          description: spec.version of the CR
+      required: [ ownerType, ownerName, category, version ]
+    ClaimExport:
+      type: object
+      properties:
+        ownerType:
+          type: string
+          enum: [ dogu, component ]
+        ownerName:
+          type: string
+        pvcName:
+          type: string
+        workload:
+          type: object
+          properties:
+            kind:
+              type: string
+              enum: [ Deployment, StatefulSet ]
+            name:
+              type: string
+          required: [ kind, name ]
+        ordinal:
+          type: integer
+          description: The StatefulSet replica that exports the PVC; absent for Deployments
+        endpointId:
+          type: string
+          description: Identity of the export endpoint; also the value of the Pod label k8s.cloudogu.com/exporter-endpoint
+        sourcePath:
+          type: string
+          description: Directory in the exporter sidecar that holds the PVC's data
+      required: [ ownerType, ownerName, pvcName, workload, endpointId, sourcePath ]
     Error:
       type: object
       properties:

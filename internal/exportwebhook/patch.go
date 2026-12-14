@@ -3,7 +3,6 @@ package exportwebhook
 import (
 	"encoding/json"
 	"fmt"
-	"path"
 	"strings"
 
 	"github.com/cloudogu/ces-exporter/discovery"
@@ -101,7 +100,7 @@ func exporterSidecar(config Config, volumes []discovery.PodVolume) corev1.Contai
 			continue
 		}
 		mounted[volume.PVCName] = true
-		mounts = append(mounts, corev1.VolumeMount{Name: volume.VolumeName, MountPath: path.Join("/export", volume.PVCName), ReadOnly: true})
+		mounts = append(mounts, corev1.VolumeMount{Name: volume.VolumeName, MountPath: exportendpoint.SourcePath(volume.PVCName), ReadOnly: true})
 	}
 	container := corev1.Container{
 		Name: sidecarName, Image: config.SidecarImage, ImagePullPolicy: corev1.PullIfNotPresent, VolumeMounts: mounts,
