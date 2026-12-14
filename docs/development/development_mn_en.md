@@ -3,7 +3,7 @@ The `ces-exporter` for Multinode CES is a CES component that provides the data o
 
 ## Migration procedure
 The basic migration process from one multinode CES instance to another multinode CES instance is described in the following diagram:
-[Migration CES MN -> CES MN](https://docs.cloudogu.com/en/usermanual/automatic_migration/reference/migration_flow/#migration-ces-mn---ces-mn)
+[Migration CES MN -> CES MN](https://docs.cloudogu.com/en/ecosystem/development-manual/core-function/automatic-migration/reference/migration_flow#migration-ces-mn---ces-mn)
 
 ## API of the CES exporter
 The API of the `ces-exporter` is described in the following OpenAPI specification: [openapi.yaml](./openapi.yaml)

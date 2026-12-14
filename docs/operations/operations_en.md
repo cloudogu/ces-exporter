@@ -1,1 +1,1 @@
-> The user manual for the CES exporter can be found as part of the automatic migration user manual at [docs.cloudogu.com](https://docs.cloudogu.com/en/usermanual/automatic_migration/how_to_guides/install_ces_vm_exporter/).
+> The user manual for the CES exporter can be found as part of the automatic migration user manual at [docs.cloudogu.com](https://docs.cloudogu.com/en/ecosystem/development-manual/core-function/automatic-migration/quickstart/install_ces_vm_exporter).
