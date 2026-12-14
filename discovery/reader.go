@@ -233,21 +233,28 @@ func (r *Reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 	if pod == nil || pod.Namespace == "" {
 		return PodSelection{}, fmt.Errorf("discovery requires a pod with a namespace")
 	}
-	result := PodSelection{Volumes: []PodVolume{}}
+	empty := PodSelection{Volumes: []PodVolume{}}
 	if !hasClaimVolumes(pod.Spec.Volumes) {
-		return result, nil
+		return empty, nil
 	}
 	work, err := r.podWorkload(ctx, pod)
 	if err != nil {
 		return PodSelection{}, err
 	}
 	if work == nil {
-		return result, nil
+		return empty, nil
 	}
 	query := r.newQuery(pod.Namespace)
-	owners, err := query.owners(ctx, selected)
-	if err != nil {
+	if err := query.collectPodClaims(ctx, pod, work, selected); err != nil {
 		return PodSelection{}, err
+	}
+	return query.podSelection(pod, work)
+}
+
+func (q *query) collectPodClaims(ctx context.Context, pod *corev1.Pod, work *workload, selected selection) error {
+	owners, err := q.owners(ctx, selected)
+	if err != nil {
+		return err
 	}
 	podClaims := map[string]bool{}
 	for _, volume := range pod.Spec.Volumes {
@@ -259,36 +266,38 @@ func (r *Reader) ResolvePod(ctx context.Context, pod *corev1.Pod, categories ...
 		var err error
 		switch {
 		case owner.Category == DoguV3:
-			err = query.collectV3Claims(ctx, owner, work, podClaims)
+			err = q.collectV3Claims(ctx, owner, work, podClaims)
 		case owner.Category == DoguV2 && owner.ownsV2Workload(*work),
 			owner.Category == Component && owner.ownsComponentWorkload(*work):
-			err = query.collectWorkloadClaims(ctx, owner, *work, pod, podClaims)
+			err = q.collectWorkloadClaims(ctx, owner, *work, pod, podClaims)
 		}
 		if err != nil {
-			return PodSelection{}, err
+			return err
 		}
 	}
+	return nil
+}
+
+func (q *query) podSelection(pod *corev1.Pod, work *workload) (PodSelection, error) {
+	result := PodSelection{Volumes: []PodVolume{}}
 	for _, volume := range pod.Spec.Volumes {
-		claim := volume.PersistentVolumeClaim
-		if claim != nil && query.claims[claim.ClaimName] != nil {
+		if ref := volume.PersistentVolumeClaim; ref != nil && q.claims[ref.ClaimName] != nil {
 			result.Volumes = append(result.Volumes, PodVolume{
-				ClaimKey:   query.claims[claim.ClaimName].ClaimKey,
+				ClaimKey:   q.claims[ref.ClaimName].ClaimKey,
 				VolumeName: volume.Name,
 			})
 		}
 	}
-
-	if len(result.Volumes) > 0 {
-		result.Workload = &work.ref
-		if work.ref.Kind == statefulSetKind {
-			ordinal, ok := claimOrdinal(pod.Name, work.ref.Name+"-")
-			if !ok {
-				return PodSelection{}, fmt.Errorf("failed to resolve oridinal for pod %q of StatefulSet %q", pod.Name, work.ref.Name)
-			}
-			result.Ordinal = &ordinal
-		}
-
+	if len(result.Volumes) == 0 {
+		return result, nil
 	}
-
+	result.Workload = &work.ref
+	if work.ref.Kind == statefulSetKind {
+		ordinal, ok := claimOrdinal(pod.Name, work.ref.Name+"-")
+		if !ok {
+			return PodSelection{}, fmt.Errorf("failed to resolve oridinal for pod %q of StatefulSet %q", pod.Name, work.ref.Name)
+		}
+		result.Ordinal = &ordinal
+	}
 	return result, nil
 }
