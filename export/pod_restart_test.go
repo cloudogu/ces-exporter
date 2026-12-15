@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -20,11 +21,12 @@ import (
 type fixedPodInventory struct {
 	discovery.Discovery
 	inventory discovery.Inventory
+	err       error
 }
 
 // Inventory returns the fixture inventory without querying Kubernetes.
 func (d fixedPodInventory) Inventory(context.Context, string, ...discovery.Category) (discovery.Inventory, error) {
-	return d.inventory, nil
+	return d.inventory, d.err
 }
 
 // TestCronJobReplacesPodsSequentially verifies that only original affected Pods
@@ -112,6 +114,88 @@ func TestPodRestarterReportsScaledDownWorkload(t *testing.T) {
 
 	require.EqualError(t, restarter.restart(t.Context()), `StatefulSet "stopped-app" is scaled to zero replicas but uses migration PVC "stopped-data". Scale up "stopped-app" to resolve this error`)
 	require.Empty(t, kube.Actions())
+}
+
+func TestPodRestarterProtectsPodsOnFailedOrRepeatedRuns(t *testing.T) {
+	const namespace = "ecosystem"
+	apiErr := errors.New("Kubernetes API unavailable")
+	for _, tc := range []struct {
+		name         string
+		wantError    string
+		inventoryErr error
+		noSelection  bool
+		injected     bool
+		ready        bool
+		noOwner      bool
+		failedList   int
+		missingList  int
+		failedDelete bool
+	}{
+		{name: "discovery unavailable", inventoryErr: apiErr, wantError: "discover export Pods"},
+		{name: "no selected Pods", noSelection: true},
+		{name: "original listing unavailable", failedList: 1, wantError: "failed to list original export Pods"},
+		{name: "defer restart while injected Pod starts", injected: true, wantError: "with injected sidecar is not Ready"},
+		{name: "leave ready injected Pod running", injected: true, ready: true},
+		{name: "unknown controller", noOwner: true, wantError: "cannot identify the controller"},
+		{name: "baseline unavailable", failedList: 2, wantError: "failed to list Pods before replacing"},
+		{name: "original Pod disappeared", missingList: 2, wantError: "changed since discovery"},
+		{name: "delete fails", failedDelete: true, wantError: "failed to delete export Pod"},
+		{name: "replacement listing fails", failedList: 3, wantError: "wait for Ready replacement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := restartFixturePod(namespace, "app", "original")
+			if tc.injected {
+				pod.Annotations = map[string]string{"k8s.cloudogu.com/exporter-injected": "true"}
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ces-exporter-sidecar"})
+			}
+			if tc.ready {
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			}
+			if tc.noOwner {
+				pod.OwnerReferences = nil
+			}
+			kube := fake.NewSimpleClientset(pod)
+			lists := 0
+			kube.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+				lists++
+				switch lists {
+				case tc.failedList:
+					return true, nil, apiErr
+				case tc.missingList:
+					return true, &corev1.PodList{}, nil
+				default:
+					return false, nil, nil
+				}
+			})
+			if tc.failedDelete {
+				kube.PrependReactor("delete", "pods", func(kubetesting.Action) (bool, runtime.Object, error) { return true, nil, apiErr })
+			}
+			discover := fixedPodInventory{err: tc.inventoryErr}
+			if !tc.noSelection {
+				discover.inventory.Claims = []discovery.Claim{{
+					Workloads: []discovery.ClaimWorkload{{DesiredReplicas: 1, PodNames: []string{pod.Name}}},
+				}}
+			}
+			restarter := NewPodRestarter(namespace, discover, kube.CoreV1().Pods(namespace))
+			err := restarter.restart(t.Context())
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			deletions := 0
+			for _, action := range kube.Actions() {
+				if action.Matches("delete", "pods") {
+					deletions++
+				}
+			}
+			if tc.failedDelete || tc.failedList == 3 {
+				require.Equal(t, 1, deletions)
+			} else {
+				require.Zero(t, deletions)
+			}
+		})
+	}
 }
 
 // restartFixturePod constructs a Pod owned by the shared fixture ReplicaSet.
