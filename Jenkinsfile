@@ -115,6 +115,10 @@ node('docker') {
                     }
 
                     stage('Prepare K3D Dependencies') {
+                       // cert-manager 1.16 is compatible with the k3s 1.28 test cluster.
+                       k3d.helm('install cert-manager cert-manager --repo https://charts.jetstack.io ' +
+                               '--version v1.16.5 --namespace cert-manager --create-namespace ' +
+                               '--set crds.enabled=true --wait --timeout 5m')
                        withCredentials([[$class: 'UsernamePasswordMultiBinding', credentialsId: 'harborhelmchartpush', usernameVariable: 'HARBOR_USERNAME', passwordVariable: 'HARBOR_PASSWORD']]) {
                           k3d.helm("registry login ${registryUrl} --username '${HARBOR_USERNAME}' --password '${HARBOR_PASSWORD}'")
                           k3d.helm("install k8s-exposition-crd oci://${registryUrl}/${registryNamespace}/k8s-exposition-crd")

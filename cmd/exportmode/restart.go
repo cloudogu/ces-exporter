@@ -78,7 +78,7 @@ func restartPods(ctx context.Context, resources client.Client, namespace string,
 	for _, name := range slices.Sorted(maps.Keys(selected)) {
 		pod := originals[name]
 		if pod == nil || pod.UID == "" {
-			failures = append(failures, fmt.Errorf("Pod %s/%s changed since the initial listing", namespace, name))
+			failures = append(failures, fmt.Errorf("pod %s/%s changed since the initial listing", namespace, name))
 			continue
 		}
 		err := resources.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
