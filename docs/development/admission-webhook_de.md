@@ -1,6 +1,6 @@
 # Admission-Webhook des CES-Exporters
 
-Der mutierende Admission-Webhook ergänzt neu erstellte Pods in einer Multinode CES um einen rsync-Sidecar. Der Sidecar stellt die für die Migration ausgewählten PVC-Daten schreibgeschützt bereit, damit der CES-Importer sie per SSH abrufen kann.
+Der mutierende Admission-Webhook ergänzt neu erstellte Pods in einer Multinode CES um einen rsync-Sidecar, wenn der Export-Modus aktiviert ist. Der Sidecar stellt die für die Migration ausgewählten PVC-Daten schreibgeschützt bereit, damit der CES-Importer sie per SSH abrufen kann.
 
 ## Aktivierung und Exportmodus
 
