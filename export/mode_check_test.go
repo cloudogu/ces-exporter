@@ -156,7 +156,7 @@ func TestModeCheckStatus(t *testing.T) {
 			objects: []runtime.Object{exportPod("nexus-0")},
 		}
 
-		assert.Equal(t, ModeStatus{State: ModeInactive, Reason: `Deployment "nexus-search" is scaled to zero replicas but uses migration PVC "nexus-search"`}, f.status(t))
+		assert.Equal(t, ModeStatus{State: ModeInactive, Reason: `Deployment "nexus-search" is scaled to zero replicas but uses migration PVC "nexus-search". Scale up "nexus-search" to resolve this error`}, f.status(t))
 	})
 
 	t.Run("inactive while a workload runs fewer Pods than desired", func(t *testing.T) {

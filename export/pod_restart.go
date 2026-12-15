@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	// replacementTimeout bounds the time allowed for one Pod replacement.
+	// replacementTimeout limits the time allowed for one Pod replacement.
 	replacementTimeout = 10 * time.Minute
 	// replacementPollInterval controls how often a pending replacement is checked.
 	replacementPollInterval = time.Second
@@ -65,7 +65,7 @@ func (r *PodRestarter) restart(ctx context.Context) error {
 
 	snapshot, err := r.pods.List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return fmt.Errorf("list original export Pods: %w", err)
+		return fmt.Errorf("failed to list original export Pods: %w", err)
 	}
 	slices.SortFunc(snapshot.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	// A previous run may have stopped while an injected replacement was still
@@ -100,7 +100,7 @@ func (r *PodRestarter) replace(ctx context.Context, pod *corev1.Pod) error {
 	}
 	current, err := r.pods.List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return fmt.Errorf("list Pods before replacing %q: %w", pod.Name, err)
+		return fmt.Errorf("failed to list Pods before replacing %q: %w", pod.Name, err)
 	}
 	// Take a fresh baseline so neither an existing sibling nor the replacement
 	// from the previous deletion can satisfy this wait.
@@ -114,7 +114,7 @@ func (r *PodRestarter) replace(ctx context.Context, pod *corev1.Pod) error {
 	if pod.DeletionTimestamp == nil {
 		slog.InfoContext(ctx, "Replacing export Pod", "namespace", r.namespace, "pod", pod.Name)
 		if err := r.pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}}); err != nil {
-			return fmt.Errorf("delete export Pod %q: %w", pod.Name, err)
+			return fmt.Errorf("failed to delete export Pod %q: %w", pod.Name, err)
 		}
 	}
 
@@ -147,7 +147,7 @@ func scaledToZero(inventory discovery.Inventory) error {
 	for _, claim := range inventory.Claims {
 		for _, workload := range claim.Workloads {
 			if workload.DesiredReplicas == 0 {
-				return fmt.Errorf("%s %q is scaled to zero replicas but uses migration PVC %q", workload.Workload.Kind, workload.Workload.Name, claim.PVCName)
+				return fmt.Errorf("%s %q is scaled to zero replicas but uses migration PVC %q. Scale up %q to resolve this error", workload.Workload.Kind, workload.Workload.Name, claim.PVCName, workload.Workload.Name)
 			}
 		}
 	}

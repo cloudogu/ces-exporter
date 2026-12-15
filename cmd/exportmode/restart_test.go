@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"testing"
 
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
@@ -10,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,4 +67,56 @@ func TestRestartDeletesOnlyInventoryPodsOnce(t *testing.T) {
 	require.NoError(t, restartPods(t.Context(), resources, namespace, &out))
 	require.Equal(t, []client.ObjectKey{client.ObjectKeyFromObject(selected)}, deleted)
 	require.Equal(t, "Pod ecosystem/store-0 deleted\n", out.String())
+
+	t.Run("pod was already deleted", func(t *testing.T) {
+		out.Reset()
+		resources := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+				return apierrors.NewNotFound(corev1.Resource("pods"), obj.GetName())
+			},
+		}).Build()
+		require.NoError(t, restartPods(t.Context(), resources, namespace, &out))
+		require.Empty(t, out.String())
+	})
+
+	t.Run("delete denied", func(t *testing.T) {
+		denied := errors.New("denied by policy")
+		resources := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error { return denied },
+		}).Build()
+		err := restartPods(t.Context(), resources, namespace, io.Discard)
+		require.ErrorIs(t, err, denied)
+		require.ErrorContains(t, err, "delete Pod ecosystem/store-0")
+	})
+
+	t.Run("selected pod has no original UID", func(t *testing.T) {
+		out.Reset()
+		withoutUID := selected.DeepCopy()
+		withoutUID.UID = ""
+		resources := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects[2:]...).WithObjects(set, withoutUID).Build()
+		require.ErrorContains(t, restartPods(t.Context(), resources, namespace, &out), "pod ecosystem/store-0 changed since the initial listing")
+		require.Empty(t, out.String())
+	})
+
+	t.Run("empty inventory", func(t *testing.T) {
+		out.Reset()
+		resources := fake.NewClientBuilder().WithScheme(scheme).Build()
+		require.NoError(t, restartPods(t.Context(), resources, namespace, &out))
+		require.Equal(t, "No Pods selected by inventory in namespace ecosystem\n", out.String())
+	})
+
+	t.Run("discovery list fails", func(t *testing.T) {
+		discoveryErr := errors.New("discovery unavailable")
+		resources := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					return c.List(ctx, list, opts...)
+				}
+				return discoveryErr
+			},
+		}).Build()
+		err := restartPods(t.Context(), resources, namespace, io.Discard)
+		require.ErrorIs(t, err, discoveryErr)
+		require.ErrorContains(t, err, "discover export Pods")
+	})
 }
