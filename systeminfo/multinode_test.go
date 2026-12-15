@@ -2,7 +2,10 @@ package systeminfo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"testing"
+
 	v1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
 	"github.com/stretchr/testify/assert"
@@ -11,15 +14,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"testing"
 )
 
 type systemInfoDoguLister struct {
 	dogus []doguv2.Dogu
+	err   error
 }
 
 func (l systemInfoDoguLister) List(context.Context, metav1.ListOptions) (*doguv2.DoguList, error) {
-	return &doguv2.DoguList{Items: l.dogus}, nil
+	return &doguv2.DoguList{Items: l.dogus}, l.err
 }
 
 func newTestMultinodeSystemInfoProvider(configMaps configMaps, pvc pvcClient, namespace string, components componentLister) *MultinodeSystemInfoProvider {
@@ -95,6 +98,18 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 	})
 
 	t.Run("getDogus()", func(t *testing.T) {
+		t.Run("reports a failed Dogu CR list before reading the registry", func(t *testing.T) {
+			listErr := errors.New("Dogu list forbidden")
+			configMaps := newMockConfigMaps(t)
+			provider := NewMultinodeSystemInfoProvider(configMaps, nil, "namespace", nil, systemInfoDoguLister{err: listErr})
+
+			dogus, err := provider.getDogus(t.Context())
+
+			require.ErrorIs(t, err, listErr)
+			require.ErrorContains(t, err, "list Dogu resources for system information")
+			require.Nil(t, dogus)
+		})
+
 		t.Run("collects V2 dogus and skips V3 dogus before reading descriptors or volumes", func(t *testing.T) {
 			cm := newMockConfigMaps(t)
 			cm.EXPECT().List(mock.Anything, mock.Anything).Return(&corev1.ConfigMapList{

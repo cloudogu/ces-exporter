@@ -10,6 +10,7 @@ import (
 
 	cesdogu "github.com/cloudogu/ces-commons-lib/dogu"
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/cesapp-lib/core"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
@@ -290,4 +291,39 @@ func TestGetOwnerExports(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, `[]`, rr.Body.String())
 	})
+}
+
+type exportModeReaderFunc func(context.Context) (export.ModeStatus, error)
+
+func (f exportModeReaderFunc) Status(ctx context.Context) (export.ModeStatus, error) {
+	return f(ctx)
+}
+
+func TestGetExportMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   export.ModeStatus
+		err      error
+		wantCode int
+		wantJSON string
+	}{
+		{name: "active", status: export.ModeStatus{State: export.ModeActive}, wantCode: http.StatusOK, wantJSON: `{"state":"active"}`},
+		{name: "inactive", status: export.ModeStatus{State: export.ModeInactive, Reason: "Pod is starting"}, wantCode: http.StatusOK, wantJSON: `{"state":"inactive","reason":"Pod is starting"}`},
+		{name: "readiness check fails", err: errors.New("list Pods forbidden"), wantCode: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := exportModeReaderFunc(func(ctx context.Context) (export.ModeStatus, error) {
+				require.Equal(t, t.Context(), ctx)
+				return tc.status, tc.err
+			})
+			mux := http.NewServeMux()
+			NewController(testNamespace, nil, nil, reader).Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v2/export/mode", nil))
+			require.Equal(t, tc.wantCode, recorder.Code)
+			if tc.wantJSON != "" {
+				require.JSONEq(t, tc.wantJSON, recorder.Body.String())
+			}
+		})
+	}
 }

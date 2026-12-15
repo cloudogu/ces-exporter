@@ -18,6 +18,10 @@ import (
 
 func Test_main(t *testing.T) {
 	t.Run("should start server", func(t *testing.T) {
+		if !isPortAvailable(8080) {
+			t.Skip("the exporter HTTP port 8080 is already in use")
+		}
+
 		// override default controller method to retrieve a kube config
 		oldGetConfigDelegate := ctrl.GetConfig
 		defer func() {
