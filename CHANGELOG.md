@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 - [#74] add discovery for getting pvc for doguV2, doguV3 and labeled components
-- [#77] add v2 exporter API routes `GET /v2/resources` and `GET /v2/export/{ownerType}/{ownerName}` for Multinode instances
-- [#77] add v2 exporter API route `GET /v2/export/mode` that reports whether all export Pods run with an exporter sidecar
+- [#77] add v2 exporter API routes:
+  - `GET /v2/resources` and `GET /v2/export/{ownerType}/{ownerName}` for Multinode instances
+  - `GET /v2/export/mode` that reports whether all export Pods run with an exporter sidecar
+  - `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` that switches the exporter Service to the source Pod of an export endpoint and returns the connection once its sidecar announces the endpoint ID in the SSH banner
+- [#77] the admission webhook passes each exporter sidecar its endpoint ID as `DOGU_NAME`, which the sidecar shows in its SSH banner, also for components
 
 ## [v3.1.1] - 2026-11-10
 

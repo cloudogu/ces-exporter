@@ -87,7 +87,8 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	discover := discovery.New(resources)
 
 	v2Controller := apiv2.NewController(config.Namespace, discover, resources,
-		export.NewModeCheck(config.Namespace, discover, resources))
+		export.NewModeCheck(config.Namespace, discover, resources),
+		export.NewEndpointSwitch(config.Namespace, resources))
 
 	var webhook *http.Server
 	var podRestarter *export.PodRestarter

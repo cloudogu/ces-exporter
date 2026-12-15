@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/export"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	"github.com/stretchr/testify/assert"
@@ -16,11 +20,16 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // testNamespace is the namespace the controller under test serves.
 const testNamespace = "ecosystem"
+
+// testTimeout limits how long a test waits for an export endpoint to answer.
+const testTimeout = 100 * time.Millisecond
 
 // fakeDiscovery answers inventory queries with a fixed result. Discovery is
 // tested in its own package; here it is the boundary of the API.
@@ -71,20 +80,97 @@ type apiFixture struct {
 	discovery fakeDiscovery
 	// crs are the Dogu and Component CRs in the cluster.
 	crs []runtime.Object
+	// noService leaves the exporter Service out of the cluster.
+	noService bool
+	// sidecars are the endpoint IDs whose sidecars run and announce their ID in
+	// the SSH banner.
+	sidecars []string
+	// gateway replaces how the in-cluster gateway answers for the endpoint ID
+	// that the exporter Service currently selects.
+	gateway func(selected string) (string, error)
+	// concurrentSwitch lets another request switch the exporter Service right
+	// after this request read it.
+	concurrentSwitch string
 }
 
-func (f apiFixture) serve(t *testing.T, method, target string) *httptest.ResponseRecorder {
+// apiServer serves the routes of one fixture against one cluster, so that
+// consecutive requests see the changes of earlier ones.
+type apiServer struct {
+	mux     *http.ServeMux
+	cluster client.Client
+}
+
+// start builds the cluster and the routes of the fixture.
+func (f apiFixture) start(t *testing.T) apiServer {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, doguv3.AddToScheme(scheme))
 	require.NoError(t, componentv1.AddToScheme(scheme))
-	builder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(f.crs...)
-	controller := NewController(testNamespace, f.discovery, builder.Build(), nil)
-	mux := http.NewServeMux()
-	controller.Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
+	require.NoError(t, corev1.AddToScheme(scheme))
+	objects := slices.Clone(f.crs)
+	if !f.noService {
+		objects = append(objects, exporterService())
+	}
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objects...)
+	if f.concurrentSwitch != "" {
+		switched := false
+		builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				service, ok := obj.(*corev1.Service)
+				if !ok || switched {
+					return nil
+				}
+				switched = true
+				other := service.DeepCopy()
+				other.Spec.Selector = map[string]string{exportendpoint.LabelKey: f.concurrentSwitch}
+				return c.Update(ctx, other)
+			},
+		})
+	}
+	cluster := builder.Build()
+	server := apiServer{cluster: cluster}
+	gateway := f.gateway
+	if gateway == nil {
+		gateway = f.sidecarBanner
+	}
+	readBanner := func(string) (string, error) {
+		return gateway(server.selector(t)[exportendpoint.LabelKey])
+	}
+	selector := export.NewEndpointSwitch(testNamespace, cluster, export.WithBannerReader(readBanner), export.WithBackoff(time.Millisecond, 5*time.Millisecond, testTimeout))
+	controller := NewController(testNamespace, f.discovery, cluster, nil, selector)
+	server.mux = http.NewServeMux()
+	controller.Register(server.mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
+	return server
+}
+
+// sidecarBanner answers like the gateway in front of the fixture's sidecars:
+// the selected sidecar announces its endpoint ID; without one, nothing answers.
+func (f apiFixture) sidecarBanner(selected string) (string, error) {
+	if !slices.Contains(f.sidecars, selected) {
+		return "", errors.New("connection refused")
+	}
+	return sshBanner(selected), nil
+}
+
+// sshBanner is the banner of a sidecar whose DOGU_NAME is announce.
+func sshBanner(announce string) string {
+	return "SSH-2.0-OpenSSH_10.0 " + announce + "\r\n"
+}
+
+// serve sends one request to the routes.
+func (s apiServer) serve(method, target string) *httptest.ResponseRecorder {
 	rr := httptest.NewRecorder()
-	mux.ServeHTTP(rr, httptest.NewRequest(method, target, nil))
+	s.mux.ServeHTTP(rr, httptest.NewRequest(method, target, nil))
 	return rr
+}
+
+// serve sends one request to a freshly started fixture.
+func (f apiFixture) serve(t *testing.T, method, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.start(t).serve(method, target)
 }
 
 func v3Dogu(name, version string, api doguv3.DoguApiVersion) *doguv3.Dogu {
@@ -254,4 +340,178 @@ func TestGetOwnerExports(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, `[]`, rr.Body.String())
 	})
+}
+
+// exporterService is the Service in front of the exporter sidecars, still
+// selecting Pods by dogu name as the Helm chart created it.
+func exporterService() *corev1.Service {
+	return &corev1.Service{
+		Namespace: testNamespace, Name: "ces-exporter-dogu-exporter",
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"dogu.name": "not_defined"},
+			Ports:    []corev1.ServicePort{{Name: "7022", Port: 7022}},
+		},
+	}
+}
+
+func TestSelectExportEndpoint(t *testing.T) {
+	nexusInventory := discovery.Inventory{
+		Owners: []discovery.Owner{nexus},
+		Claims: []discovery.Claim{
+			nexusClaim("data-nexus-0", statefulSet("nexus", ptr.To[int32](0))),
+			nexusClaim("data-nexus-1", statefulSet("nexus", ptr.To[int32](1))),
+			nexusClaim("nexus-blobs", statefulSet("nexus", nil)),
+			nexusClaim("data-nexus-postgresql-0", statefulSet("nexus-postgresql", ptr.To[int32](0))),
+			nexusClaim("nexus-search", deployment("nexus-search")),
+		},
+	}
+
+	t.Run("switches the exporter Service to the source Pod of each requested endpoint", func(t *testing.T) {
+		server := apiFixture{
+			discovery: fakeDiscovery{inventory: nexusInventory},
+			sidecars:  []string{"statefulset.nexus.0", "statefulset.nexus-postgresql.0", "deployment.nexus-search"},
+		}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus.0")
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.JSONEq(t, `{"ownerType":"dogu","ownerName":"nexus","endpointId":"statefulset.nexus.0","exporterPort":7022,"pvcs":[
+			{"pvcName":"data-nexus-0","sourcePath":"/export/data-nexus-0"},
+			{"pvcName":"nexus-blobs","sourcePath":"/export/nexus-blobs"}
+		]}`, rr.Body.String())
+		assert.Equal(t, map[string]string{"k8s.cloudogu.com/exporter-endpoint": "statefulset.nexus.0"}, server.selector(t))
+
+		rr = server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus-postgresql.0")
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.JSONEq(t, `{"ownerType":"dogu","ownerName":"nexus","endpointId":"statefulset.nexus-postgresql.0","exporterPort":7022,"pvcs":[
+			{"pvcName":"data-nexus-postgresql-0","sourcePath":"/export/data-nexus-postgresql-0"}
+		]}`, rr.Body.String())
+		assert.Equal(t, map[string]string{"k8s.cloudogu.com/exporter-endpoint": "statefulset.nexus-postgresql.0"}, server.selector(t))
+
+		rr = server.serve(http.MethodPost, "/v2/export/dogu/nexus/deployment.nexus-search")
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.JSONEq(t, `{"ownerType":"dogu","ownerName":"nexus","endpointId":"deployment.nexus-search","exporterPort":7022,"pvcs":[
+			{"pvcName":"nexus-search","sourcePath":"/export/nexus-search"}
+		]}`, rr.Body.String())
+	})
+
+	t.Run("endpoint that is unknown or belongs to another owner is not found and leaves the Service unchanged", func(t *testing.T) {
+		inventory := nexusInventory
+		inventory.Owners = append(slices.Clone(inventory.Owners), discovery.Owner{Type: discovery.OwnerDogu, Name: "redmine", Category: discovery.DoguV2})
+		inventory.Claims = append(slices.Clone(inventory.Claims), discovery.Claim{
+			OwnerType: discovery.OwnerDogu, OwnerName: "redmine", PVCName: "redmine-data",
+			Workloads: []discovery.ClaimWorkload{deployment("redmine")},
+		})
+		server := apiFixture{discovery: fakeDiscovery{inventory: inventory}, sidecars: []string{"deployment.redmine"}}.start(t)
+
+		for _, target := range []string{"/v2/export/dogu/nexus/statefulset.nexus.7", "/v2/export/dogu/nexus/deployment.redmine"} {
+			rr := server.serve(http.MethodPost, target)
+
+			assert.Equal(t, http.StatusNotFound, rr.Code, target)
+			assert.Contains(t, rr.Body.String(), "is no export endpoint of dogu", target)
+		}
+		assert.Equal(t, map[string]string{"dogu.name": "not_defined"}, server.selector(t))
+	})
+
+	t.Run("source Pod whose sidecar never answers times out as unavailable", func(t *testing.T) {
+		tries := 0
+		server := apiFixture{
+			discovery: fakeDiscovery{inventory: nexusInventory},
+			gateway: func(string) (string, error) {
+				tries++
+				return "", errors.New("i/o timeout")
+			},
+		}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus.0")
+
+		assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+		assert.Contains(t, rr.Body.String(), "within 100ms: read SSH banner: i/o timeout")
+		assert.NotContains(t, rr.Body.String(), "exporterPort")
+		assert.Greater(t, tries, 1, "checks again until the timeout")
+	})
+
+	t.Run("connection is returned once the requested endpoint answers instead of the previous one", func(t *testing.T) {
+		tries := 0
+		server := apiFixture{
+			discovery: fakeDiscovery{inventory: nexusInventory},
+			// the gateway keeps routing to the previous source Pod for a while
+			gateway: func(selected string) (string, error) {
+				tries++
+				if tries < 3 {
+					return sshBanner("statefulset.nexus.0"), nil
+				}
+				return sshBanner(selected), nil
+			},
+		}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus-postgresql.0")
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Contains(t, rr.Body.String(), `"exporterPort":7022`)
+		assert.Equal(t, 3, tries)
+	})
+
+	t.Run("foreign sidecar behind the Service is unavailable", func(t *testing.T) {
+		server := apiFixture{
+			discovery: fakeDiscovery{inventory: nexusInventory},
+			gateway:   func(string) (string, error) { return sshBanner("statefulset.nexus.0"), nil },
+		}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus-postgresql.0")
+
+		assert.Equal(t, http.StatusServiceUnavailable, rr.Code)
+		assert.Contains(t, rr.Body.String(), `answered as \"statefulset.nexus.0\"`)
+		assert.NotContains(t, rr.Body.String(), "exporterPort")
+	})
+
+	t.Run("banner must name the endpoint exactly", func(t *testing.T) {
+		for _, banner := range []string{
+			sshBanner("statefulset.nexus.10"),
+			"SSH-2.0-OpenSSH_10.0\r\n",
+			"SSH-2.0-OpenSSH_10.0 xstatefulset.nexus.1\r\n",
+			"HTTP/1.1 400 Bad Request\r\n",
+		} {
+			server := apiFixture{
+				discovery: fakeDiscovery{inventory: nexusInventory},
+				gateway:   func(string) (string, error) { return banner, nil },
+			}.start(t)
+
+			rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus.1")
+
+			assert.Equal(t, http.StatusServiceUnavailable, rr.Code, banner)
+		}
+	})
+
+	t.Run("last of two concurrent switches wins without a conflict", func(t *testing.T) {
+		server := apiFixture{
+			discovery:        fakeDiscovery{inventory: nexusInventory},
+			sidecars:         []string{"statefulset.nexus.0"},
+			concurrentSwitch: "statefulset.nexus-postgresql.0",
+		}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus.0")
+
+		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, map[string]string{"k8s.cloudogu.com/exporter-endpoint": "statefulset.nexus.0"}, server.selector(t))
+	})
+
+	t.Run("missing exporter Service is an internal error", func(t *testing.T) {
+		server := apiFixture{discovery: fakeDiscovery{inventory: nexusInventory}, noService: true, sidecars: []string{"statefulset.nexus.0"}}.start(t)
+
+		rr := server.serve(http.MethodPost, "/v2/export/dogu/nexus/statefulset.nexus.0")
+
+		assert.Equal(t, http.StatusInternalServerError, rr.Code)
+		assert.Contains(t, rr.Body.String(), `get Service \"ces-exporter-dogu-exporter\"`)
+	})
+}
+
+// selector reads the current selector of the exporter Service.
+func (s apiServer) selector(t *testing.T) map[string]string {
+	t.Helper()
+	var service corev1.Service
+	require.NoError(t, s.cluster.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: "ces-exporter-dogu-exporter"}, &service))
+	return service.Spec.Selector
 }

@@ -110,6 +110,9 @@ func TestAdmissionExportMode(t *testing.T) {
 		{Name: keyVolumeName, MountPath: "/root/.ssh/authorized_keys", SubPath: "publicKey", ReadOnly: true},
 		{Name: volume.Name, MountPath: "/export/nexus", ReadOnly: true},
 	}, sidecar.VolumeMounts)
+	// The sidecar image adds DOGU_NAME to its SSH banner; the endpoint ID lets
+	// the exporter tell which endpoint answers behind the shared Service.
+	require.Equal(t, []corev1.EnvVar{{Name: "DOGU_NAME", Value: "statefulset.nexus.0"}}, sidecar.Env)
 	require.True(t, HasInjectedSidecar(&mutated))
 	require.False(t, HasInjectedSidecar(&pod))
 	markedOnly := pod.DeepCopy()

@@ -8,6 +8,15 @@ The basic migration process from one multinode CES instance to another multinode
 ## API of the CES exporter
 The API of the `ces-exporter` is described in the following OpenAPI specification: [openapi.yaml](./openapi.yaml)
 
+### Second API generation (`/v2`)
+The routes under `/v2` exist only on Multinode instances. Classic answers them with 404. They require the same API key as the other routes. They cover V2 dogus, V3 dogus and components marked for migration. The data comes from the [PVC discovery](./discovery_en.md), the sidecars from the admission webhook.
+
+- **Inventory:** `GET /v2/resources` lists all dogus and components with category and version. `GET /v2/export/{ownerType}/{ownerName}` lists the migration PVCs of one owner with their export endpoint and the path in the sidecar (`/export/<pvcName>`).
+- **Status:** `GET /v2/export/mode` reports `active` only when the export mode is enabled in the webhook ConfigMap and every export Pod is `Ready` with an injected sidecar. Otherwise it reports `inactive` and names the first reason.
+- **Endpoint ID:** An export endpoint is the source Pod that exports one or more PVCs. Its ID is derived from the workload on every request: `deployment.<name>` for all replicas of a Deployment, `statefulset.<name>.<ordinal>` for one StatefulSet replica. An ID longer than 63 characters is shortened with a hash. The webhook sets the same ID as the label `k8s.cloudogu.com/exporter-endpoint` on the injected Pod.
+- **Label switch:** `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` replaces the whole selector of the Service `ces-exporter-dogu-exporter` with `k8s.cloudogu.com/exporter-endpoint: <endpointId>`. This uses server-side apply (field manager `ces-exporter`, forced), so concurrent switches do not run into version conflicts. Dogu and component Services stay unchanged. Several endpoints of one owner are switched one after another. Concurrent calls are not locked: the last one wins.
+- **Check:** The switch returns the exporter port only after the check passes. The webhook passes each sidecar its endpoint ID as `DOGU_NAME`, and the sidecar image appends this value to its SSH banner. The switch reads the banner through the in-cluster gateway until its last word is exactly the requested ID: first after 100 ms, then at doubling intervals of at most 1 s. Right after the switch, the previous sidecar may still answer. Because the banner shows who answers over the actual path, this proves identity and readiness. In total it waits at most 10 s, as long as the sidecar wait of the first API generation. If the right sidecar does not answer within that time, the route answers with 503.
+
 ## Development in the DEV CES cluster
 To test the `ces-exporter` component in a CES cluster, the following make targets can be used:
 
