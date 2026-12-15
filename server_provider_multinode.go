@@ -86,7 +86,8 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 
 	discover := discovery.New(resources)
 
-	v2Controller := apiv2.NewController(config.Namespace, discover, resources,
+	versions := libdogu.NewDoguVersionRegistry(cl.CoreV1().ConfigMaps(config.Namespace))
+	v2Controller := apiv2.NewController(config.Namespace, discover, versions,
 		export.NewModeCheck(config.Namespace, discover, resources))
 
 	var webhook *http.Server
@@ -129,6 +130,7 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 		m.client.CoreV1().PersistentVolumeClaims(m.config.Namespace),
 		m.config.Namespace,
 		m.componentClient.Components(m.config.Namespace),
+		dogus,
 	)
 	systemInfoController := systeminfo.NewController(systemInfoProvider)
 

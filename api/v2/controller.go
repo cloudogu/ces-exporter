@@ -15,10 +15,7 @@ import (
 	"github.com/cloudogu/ces-exporter/discovery"
 	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
-	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
-	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // kindStatefulSet is the workload kind whose replicas own separate claims.
@@ -29,17 +26,22 @@ type exportModeReader interface {
 	Status(ctx context.Context) (export.ModeStatus, error)
 }
 
+type resourceDiscovery interface {
+	discovery.Discovery
+	Resources(context.Context, string, discovery.V2VersionRegistry) ([]discovery.Resource, error)
+}
+
 // Controller serves the inventory of the migration sources in one namespace.
 type Controller struct {
 	namespace        string
-	discovery        discovery.Discovery
-	crs              client.Reader
+	discovery        resourceDiscovery
+	versions         discovery.V2VersionRegistry
 	exportModeReader exportModeReader
 }
 
 // NewController creates the v2 API for the given namespace.
-func NewController(namespace string, discover discovery.Discovery, crs client.Reader, mode exportModeReader) *Controller {
-	return &Controller{namespace: namespace, discovery: discover, crs: crs, exportModeReader: mode}
+func NewController(namespace string, discover resourceDiscovery, versions discovery.V2VersionRegistry, mode exportModeReader) *Controller {
+	return &Controller{namespace: namespace, discovery: discover, versions: versions, exportModeReader: mode}
 }
 
 // Register adds the v2 routes to mux, each wrapped by auth.
@@ -60,36 +62,12 @@ func (c *Controller) GetExportMode(w http.ResponseWriter, r *http.Request) {
 	core.JSON(w, http.StatusOK, status)
 }
 
-// resource is an entry of GET /v2/resources.
-type resource struct {
-	OwnerType discovery.OwnerType `json:"ownerType"`
-	OwnerName string              `json:"ownerName"`
-	Category  discovery.Category  `json:"category"`
-	Version   string              `json:"version"`
-}
-
-// GetResources lists all migration owners with the version from their CR.
+// GetResources lists the resources used to check system equality before migration.
 func (c *Controller) GetResources(w http.ResponseWriter, r *http.Request) {
-	inventory, err := c.discovery.Inventory(r.Context(), c.namespace)
+	resources, err := c.discovery.Resources(r.Context(), c.namespace, c.versions)
 	if err != nil {
 		inventoryErrorResponse(w, err)
 		return
-	}
-
-	versions, err := c.versions(r.Context())
-	if err != nil {
-		core.InternalServerErrorResponse(w, err)
-		return
-	}
-
-	resources := make([]resource, 0, len(inventory.Owners))
-	for _, owner := range inventory.Owners {
-		resources = append(resources, resource{
-			OwnerType: owner.Type,
-			OwnerName: owner.Name,
-			Category:  owner.Category,
-			Version:   versions[ownerKey{owner.Type, owner.Name}],
-		})
 	}
 
 	core.JSON(w, http.StatusOK, resources)
@@ -107,37 +85,6 @@ func inventoryErrorResponse(w http.ResponseWriter, err error) {
 	}
 
 	core.InternalServerErrorResponse(w, err)
-}
-
-// ownerKey identifies an owner's CR independent of its category.
-type ownerKey struct {
-	ownerType discovery.OwnerType
-	name      string
-}
-
-// versions reads spec.version of all Dogu and Component CRs in the namespace.
-// Like Discovery, it reads Dogus only through V3beta1, which serves V2 and V3 dogus.
-func (c *Controller) versions(ctx context.Context) (map[ownerKey]string, error) {
-	versions := map[ownerKey]string{}
-	var dogus doguv3.DoguList
-	if err := c.crs.List(ctx, &dogus, client.InNamespace(c.namespace)); err != nil {
-		return nil, fmt.Errorf("list Dogus using v3beta1 in namespace %q: %w", c.namespace, err)
-	}
-
-	for _, dogu := range dogus.Items {
-		versions[ownerKey{discovery.OwnerDogu, dogu.Name}] = dogu.Spec.Version
-	}
-
-	var components componentv1.ComponentList
-	if err := c.crs.List(ctx, &components, client.InNamespace(c.namespace)); err != nil {
-		return nil, fmt.Errorf("list Components in namespace %q: %w", c.namespace, err)
-	}
-
-	for _, component := range components.Items {
-		versions[ownerKey{discovery.OwnerComponent, component.Name}] = component.Spec.Version
-	}
-
-	return versions, nil
 }
 
 // claimExport is an entry of GET /v2/export/{ownerType}/{ownerName}: one

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	v1 "github.com/cloudogu/k8s-component-lib/api/v1"
+	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
+	dogucompat "github.com/cloudogu/k8s-dogu-lib/v3/api/v2"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,19 +29,25 @@ type componentLister interface {
 	List(ctx context.Context, opts metav1.ListOptions) (*v1.ComponentList, error)
 }
 
+type doguLister interface {
+	List(ctx context.Context, opts metav1.ListOptions) (*doguv2.DoguList, error)
+}
+
 type MultinodeSystemInfoProvider struct {
 	configMaps      configMaps
 	pvc             pvcClient
 	namespace       string
 	componentLister componentLister
+	doguLister      doguLister
 }
 
-func NewMultinodeSystemInfoProvider(configMaps configMaps, pvc pvcClient, namespace string, componentLister componentLister) *MultinodeSystemInfoProvider {
+func NewMultinodeSystemInfoProvider(configMaps configMaps, pvc pvcClient, namespace string, componentLister componentLister, doguLister doguLister) *MultinodeSystemInfoProvider {
 	return &MultinodeSystemInfoProvider{
 		configMaps:      configMaps,
 		pvc:             pvc,
 		namespace:       namespace,
 		componentLister: componentLister,
+		doguLister:      doguLister,
 	}
 }
 
@@ -72,6 +80,17 @@ func (m *MultinodeSystemInfoProvider) getComponents(ctx context.Context) ([]comp
 
 func (m *MultinodeSystemInfoProvider) getDogus(ctx context.Context) ([]dogu, error) {
 	slog.Debug("collect dogus from local dogu registry...")
+	doguResources, err := m.doguLister.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list Dogu resources for system information: %w", err)
+	}
+	nonV2Dogus := make(map[string]bool)
+	for _, d := range doguResources.Items {
+		view := dogucompat.Dogu{ObjectMeta: d.ObjectMeta}
+		if !view.IsV2() {
+			nonV2Dogus[d.Name] = true
+		}
+	}
 	localDoguReg := libdogu.NewDoguVersionRegistry(m.configMaps)
 	doguRepository := libdogu.NewLocalDoguDescriptorRepository(m.configMaps)
 
@@ -82,6 +101,9 @@ func (m *MultinodeSystemInfoProvider) getDogus(ctx context.Context) ([]dogu, err
 	}
 
 	for _, d := range localDogus {
+		if nonV2Dogus[d.Name.String()] {
+			continue
+		}
 		slog.Debug(fmt.Sprintf("found dogu %s in version %s in local dogu registry", d.Name.String(), d.Version.String()))
 
 		doguDescriptor, err := doguRepository.Get(ctx, d)
