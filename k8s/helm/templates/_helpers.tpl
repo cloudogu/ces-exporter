@@ -7,6 +7,11 @@ Kubernetes 1.4+.
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{/* Keep the webhook Service and its TLS DNS name within the DNS label limit. */}}
+{{- define "ces-exporter.webhookName" -}}
+{{- printf "%s-webhook" (include "ces-exporter.name" . | trunc 55 | trimSuffix "-") -}}
+{{- end }}
+
 
 {{/* All-in-one labels */}}
 {{- define "ces-exporter.labels" -}}

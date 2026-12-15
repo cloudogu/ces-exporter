@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
-	"github.com/cloudogu/ces-exporter/core"
 	"log/slog"
+	"net/http"
 	"os"
+
+	"github.com/cloudogu/ces-exporter/core"
 )
 
 func exitWithError(err error) {
@@ -13,21 +15,23 @@ func exitWithError(err error) {
 }
 
 func main() {
-	ctx := context.Background()
+	if err := runExporter(context.Background(), (*http.Server).ListenAndServe); err != nil {
+		exitWithError(err)
+	}
+}
 
+func runExporter(ctx context.Context, serveHTTP func(*http.Server) error) error {
 	config, err := core.ReadConfigFromEnv()
 	if err != nil {
-		exitWithError(err)
+		return err
 	}
 
 	configureLogger(config)
 
 	srv, err := newServer(config)
 	if err != nil {
-		exitWithError(err)
+		return err
 	}
 
-	if err := srv.run(ctx); err != nil {
-		exitWithError(err)
-	}
+	return srv.run(ctx, serveHTTP)
 }

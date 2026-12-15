@@ -4,15 +4,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
+	"testing"
+	"testing/synctest"
+
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/v2"
-	"log/slog"
-	"os"
-	"testing"
-	"time"
 )
 
 func TestWriteAuthorizedKey(t *testing.T) {
@@ -40,78 +41,55 @@ func TestWriteAuthorizedKey(t *testing.T) {
 }
 
 func TestUpdateApiKeysAndSshKey(t *testing.T) {
-	t.Run("will update apiKey", func(t *testing.T) {
-		err := os.Setenv(fqdnEnv, "fqdn")
-		require.NoError(t, err)
+	t.Setenv(fqdnEnv, "fqdn")
+	synctest.Test(t, func(t *testing.T) {
 		confCtx := newMockWatchConfigurationContext(t)
 		confCtx.EXPECT().Get(regKeyVolumeIncreaseFactor).Return("1.3", nil)
-		confCtx.EXPECT().Get(regKeyApi).Return("oldval", nil).Once()
+		readApiKey := make(chan struct{})
+		confCtx.EXPECT().Get(regKeyApi).RunAndReturn(func(_ string) (string, error) {
+			<-readApiKey
+			return "oldval", nil
+		}).Once()
 		confCtx.EXPECT().Get(regKeySsh).Return("oldssh", nil).Once()
-		confCtx.EXPECT().
-			Watch(mock.Anything, regKeyApi, mock.Anything, mock.Anything).
-			Run(
-				func(
-					ctx context.Context,
-					key string,
-					recursive bool,
-					eventChannel chan *client.Response) {
-					time.Sleep(500 * time.Millisecond)
-					response := &client.Response{
-						Node: &client.Node{
-							Value: "newval",
-						},
-					}
-					eventChannel <- response
-				},
-			).Once()
-		confCtx.EXPECT().
-			Watch(mock.Anything, regKeySsh, mock.Anything, mock.Anything).
-			Run(
-				func(
-					ctx context.Context,
-					key string,
-					recursive bool,
-					eventChannel chan *client.Response) {
-					time.Sleep(500 * time.Millisecond)
-					response := &client.Response{
-						Node: &client.Node{
-							Value: "newssh",
-						},
-					}
-					eventChannel <- response
-				},
-			).Once()
+		var apiEvents, sshEvents chan *client.Response
+		confCtx.EXPECT().Watch(mock.Anything, regKeyApi, false, mock.Anything).
+			Run(func(_ context.Context, _ string, _ bool, events chan *client.Response) {
+				apiEvents = events
+			}).Once()
+		confCtx.EXPECT().Watch(mock.Anything, regKeySsh, false, mock.Anything).
+			Run(func(_ context.Context, _ string, _ bool, events chan *client.Response) {
+				sshEvents = events
+			}).Once()
+
 		conf := core.Configuration{
 			ApiKey:    "original",
 			IsClassic: true,
 		}
-		srv, err := newServer(conf)
-		require.NoError(t, err)
-		provider, err := newClassicControllerProvider(srv.config)
+		provider, err := newClassicControllerProvider(&conf)
 		require.NoError(t, err)
 
 		provider.reg = confCtx
-		counter := 0
-		provider.write = func(name string, data []byte, perm os.FileMode) error {
-			assert.Equal(t, "/root/.ssh/authorized_keys", name)
-			if counter == 0 {
-				assert.Equal(t, "oldssh", string(data))
-				counter++
-			} else {
-				assert.Equal(t, "newssh", string(data))
-			}
+		var writtenKeys []string
+		provider.write = func(name string, data []byte, _ os.FileMode) error {
+			assert.Equal(t, authorizedKeys, name)
+			writtenKeys = append(writtenKeys, string(data))
 			return nil
 		}
 
-		srv.controllerProvider = provider
+		provider.createControllers(t.Context())
+		// Release the registry response after controller setup has read the configuration.
+		close(readApiKey)
+		synctest.Wait()
+		defer close(apiEvents)
+		defer close(sshEvents)
+		require.Equal(t, "oldval", conf.ApiKey)
+		require.Equal(t, []string{"oldssh"}, writtenKeys)
 
-		_, _, _, _ = provider.createControllers(context.Background())
-
-		assert.Equal(t, "original", srv.config.ApiKey)
-		time.Sleep(100 * time.Millisecond)
-		assert.Equal(t, "oldval", srv.config.ApiKey)
-		time.Sleep(500 * time.Millisecond)
-		assert.Equal(t, "newval", srv.config.ApiKey)
+		apiEvents <- &client.Response{Node: &client.Node{Value: "newval"}}
+		sshEvents <- &client.Response{Node: &client.Node{Value: "newssh"}}
+		synctest.Wait()
+		require.Equal(t, "newval", conf.ApiKey)
+		require.Equal(t, []string{"oldssh", "newssh"}, writtenKeys)
 	})
 }
 

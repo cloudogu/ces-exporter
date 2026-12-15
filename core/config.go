@@ -7,13 +7,17 @@ import (
 )
 
 const (
-	logLevelEnv       = "LOG_LEVEL"
-	basePathEnv       = "BASE_PATH"
-	NamespaceEnv      = "NAMESPACE"
-	ApiKeyEnv         = "API_KEY"
-	CronJobVerboseEnv = "EXPORT_CRON_VERBOSE"
-	CronJobEnv        = "EXPORT_CRON"
-	volumeBasePath    = "VOLUME_BASE"
+	logLevelEnv               = "LOG_LEVEL"
+	basePathEnv               = "BASE_PATH"
+	NamespaceEnv              = "NAMESPACE"
+	ApiKeyEnv                 = "API_KEY"
+	CronJobVerboseEnv         = "EXPORT_CRON_VERBOSE"
+	CronJobEnv                = "EXPORT_CRON"
+	volumeBasePath            = "VOLUME_BASE"
+	webhookCertDir            = "EXPORT_WEBHOOK_CERT_DIR"
+	webhookSidecarImage       = "EXPORT_WEBHOOK_SIDECAR_IMAGE"
+	webhookPublicKeyConfigMap = "EXPORT_WEBHOOK_PUBLIC_KEY_CONFIG_MAP"
+	webhookPublicKeyDataKey   = "EXPORT_WEBHOOK_PUBLIC_KEY_DATA_KEY"
 )
 
 const (
@@ -44,8 +48,21 @@ type Configuration struct {
 	ClassicExportPort int
 	// VolumesBasePath defines the base directory path for storing volume-related data.
 	VolumesBasePath string
+	// ExportWebhook configures the optional HTTPS Pod admission endpoint.
+	ExportWebhook ExportWebhookConfiguration
 }
 
+// ExportWebhookConfiguration holds the TLS directory and sidecar settings
+// for Multinode admission. An empty CertDir disables the listener.
+type ExportWebhookConfiguration struct {
+	CertDir            string
+	SidecarImage       string
+	PublicKeyConfigMap string
+	PublicKeyDataKey   string
+}
+
+// ReadConfigFromEnv reads exporter settings and validates the required
+// API key and namespace for Multinode mode.
 func ReadConfigFromEnv() (Configuration, error) {
 	conf := Configuration{}
 
@@ -84,5 +101,11 @@ func ReadConfigFromEnv() (Configuration, error) {
 		conf.VolumesBasePath = defaultVolumeBasePath
 	}
 
+	conf.ExportWebhook = ExportWebhookConfiguration{
+		CertDir:            os.Getenv(webhookCertDir),
+		SidecarImage:       os.Getenv(webhookSidecarImage),
+		PublicKeyConfigMap: os.Getenv(webhookPublicKeyConfigMap),
+		PublicKeyDataKey:   os.Getenv(webhookPublicKeyDataKey),
+	}
 	return conf, nil
 }
