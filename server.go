@@ -88,7 +88,7 @@ func newServer(config core.Configuration) (*server, error) {
 
 // run serves the exporter until context cancellation or process termination.
 // It shuts down both listeners and returns unexpected admission listener errors.
-func (s *server) run(ctx context.Context) error {
+func (s *server) run(ctx context.Context, serveHTTP func(*http.Server) error) error {
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -100,7 +100,7 @@ func (s *server) run(ctx context.Context) error {
 	}
 	go func() {
 		slog.Info(fmt.Sprintf("listening on %s", httpServer.Addr))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serveHTTP(httpServer); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("error start serving.", "err", err)
 		}
 	}()

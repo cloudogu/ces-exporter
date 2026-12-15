@@ -110,7 +110,7 @@ func TestPodRestarterReportsScaledDownWorkload(t *testing.T) {
 	}}}
 	restarter := NewPodRestarter(namespace, discover, kube.CoreV1().Pods(namespace))
 
-	require.EqualError(t, restarter.restart(t.Context()), `StatefulSet "stopped-app" is scaled to zero replicas but uses migration PVC "stopped-data"`)
+	require.EqualError(t, restarter.restart(t.Context()), `StatefulSet "stopped-app" is scaled to zero replicas but uses migration PVC "stopped-data". Scale up "stopped-app" to resolve this error`)
 	require.Empty(t, kube.Actions())
 }
 
