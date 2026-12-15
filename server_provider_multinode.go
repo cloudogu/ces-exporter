@@ -102,8 +102,8 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	}, nil
 }
 
-// createControllers builds the Multinode API controllers and starts the
-// configured export schedule with a ConfigMap client scoped to the exporter namespace.
+// createControllers builds the Multinode API controllers and starts the export
+// schedule when configured and the webhook is enabled.
 func (m *multinodeControllerProvider) createControllers(_ context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller) {
 	configMaps := m.client.CoreV1().ConfigMaps(m.config.Namespace)
 	secrets := m.client.CoreV1().Secrets(m.config.Namespace)
@@ -146,10 +146,9 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	return systemInfoController, configController, maintenanceModeController, exportModeController
 }
 
-// startCronJob runs the configured export schedule with the namespaced ConfigMap
-// client and optional Pod restarter. It logs any scheduling error.
+// startCronJob runs the configured export schedule when the webhook is enabled.
 func (m *multinodeControllerProvider) startCronJob(configMaps corev1.ConfigMapInterface) {
-	if m.config.CronExp == "" {
+	if m.exportWebhook == nil || m.config.CronExp == "" {
 		return
 	}
 	cj := export.NewCronJob(m.config.CronExp, configMaps, m.config.Namespace, m.config.VerboseCron, m.podRestarter)

@@ -88,6 +88,39 @@ func TestCallCronJob(t *testing.T) {
 	})
 }
 
+func TestEnableWebhookExportModeRetriesConcurrentChanges(t *testing.T) {
+	const name = "ces-exporter-webhook-config"
+	const namespace = "ecosystem"
+	ctx := t.Context()
+	resource := schema.GroupResource{Resource: "configmaps"}
+	configMaps := newMockConfigMaps(t)
+	created := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Data:       map[string]string{"exportMode": "true"},
+	}
+	existing := created.DeepCopy()
+	existing.ResourceVersion = "1"
+	existing.Data["exportMode"] = "false"
+	updated := existing.DeepCopy()
+	updated.Data["exportMode"] = "true"
+	latest := updated.DeepCopy()
+	latest.ResourceVersion = "2"
+
+	mock.InOrder(
+		configMaps.EXPECT().Get(ctx, name, metav1.GetOptions{}).
+			Return(nil, apierrors.NewNotFound(resource, name)).Once(),
+		configMaps.EXPECT().Create(ctx, created, metav1.CreateOptions{}).
+			Return(nil, apierrors.NewAlreadyExists(resource, name)).Once(),
+		configMaps.EXPECT().Get(ctx, name, metav1.GetOptions{}).Return(existing, nil).Once(),
+		configMaps.EXPECT().Update(ctx, updated, metav1.UpdateOptions{}).
+			Return(nil, apierrors.NewConflict(resource, name, fmt.Errorf("concurrent update"))).Once(),
+		configMaps.EXPECT().Get(ctx, name, metav1.GetOptions{}).Return(latest, nil).Once(),
+	)
+
+	cronjob := NewCronJob("* * * * *", configMaps, namespace, true, nil)
+	require.NoError(t, cronjob.enableWebhookExportMode(ctx))
+}
+
 // TestRunCronJob verifies that Run registers the configured schedule and that
 // the scheduled task can leave an already enabled ConfigMap in place.
 func TestRunCronJob(t *testing.T) {

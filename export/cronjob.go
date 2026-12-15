@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/adhocore/gronx"
 	"github.com/adhocore/gronx/pkg/tasker"
@@ -97,28 +98,40 @@ func (cj *CronJob) callCronJob(ctx context.Context) (int, error) {
 // entry to "true", preserving all other data. It returns API errors after
 // retrying concurrent creates or updates against the latest ConfigMap.
 func (cj *CronJob) enableWebhookExportMode(ctx context.Context) error {
-	return retry.OnError(retry.DefaultRetry, func(err error) bool {
-		return apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err)
-	}, func() error {
-		configMap, err := cj.configMaps.Get(ctx, exportwebhook.ModeConfigMapName, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			_, err = cj.configMaps.Create(ctx, &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: exportwebhook.ModeConfigMapName, Namespace: cj.namespace},
-				Data:       map[string]string{exportwebhook.ExportModeDataKey: "true"},
-			}, metav1.CreateOptions{})
+	backoff := retry.DefaultRetry
+	var err error
+	for backoff.Steps > 0 {
+		err = cj.setWebhookExportMode(ctx)
+		if !apierrors.IsAlreadyExists(err) && !apierrors.IsConflict(err) {
 			return err
 		}
-		if err != nil {
-			return err
+		if backoff.Steps == 1 {
+			break
 		}
-		if configMap.Data[exportwebhook.ExportModeDataKey] == "true" {
-			return nil
-		}
-		if configMap.Data == nil {
-			configMap.Data = make(map[string]string)
-		}
-		configMap.Data[exportwebhook.ExportModeDataKey] = "true"
-		_, err = cj.configMaps.Update(ctx, configMap, metav1.UpdateOptions{})
+		time.Sleep(backoff.Step())
+	}
+	return err
+}
+
+func (cj *CronJob) setWebhookExportMode(ctx context.Context) error {
+	configMap, err := cj.configMaps.Get(ctx, exportwebhook.ModeConfigMapName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = cj.configMaps.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: exportwebhook.ModeConfigMapName, Namespace: cj.namespace},
+			Data:       map[string]string{exportwebhook.ExportModeDataKey: "true"},
+		}, metav1.CreateOptions{})
 		return err
-	})
+	}
+	if err != nil {
+		return err
+	}
+	if configMap.Data == nil {
+		configMap.Data = make(map[string]string)
+	}
+	if configMap.Data[exportwebhook.ExportModeDataKey] == "true" {
+		return nil
+	}
+	configMap.Data[exportwebhook.ExportModeDataKey] = "true"
+	_, err = cj.configMaps.Update(ctx, configMap, metav1.UpdateOptions{})
+	return err
 }
