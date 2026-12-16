@@ -71,8 +71,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/DoguExportInfo"
               examples:
-                doguExportInfo:
-                  $ref: '#/components/examples/doguExportInfo'
+                classic:
+                  $ref: '#/components/examples/doguExportInfoClassic'
+                multinode:
+                  $ref: '#/components/examples/doguExportInfoMultinode'
         "404":
           description: Not Found - there is no dogu ready for export
           content:
@@ -111,8 +113,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/DoguExportInfo"
               examples:
-                doguExportInfo:
-                  $ref: '#/components/examples/doguExportInfo'
+                classic:
+                  $ref: '#/components/examples/doguExportInfoClassic'
+                multinode:
+                  $ref: '#/components/examples/doguExportInfoMultinode'
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -756,8 +760,15 @@ components:
         backupSchedules:
           - name: "daily-backup"
             schedule: "0 0 * * *"
-    doguExportInfo:
+    doguExportInfoClassic:
+      summary: Classic CES
       value:
         dogu: "cas"
-        volumePath: "/data/cas"
+        volumePath: "/data/cas/volumes"
+        exporterPort: 7022
+    doguExportInfoMultinode:
+      summary: Multinode CES
+      value:
+        dogu: "cas"
+        volumePath: "/export/cas"
         exporterPort: 7022

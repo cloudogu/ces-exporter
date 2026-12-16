@@ -189,7 +189,7 @@ func TestMultinodeSetExportDogu(t *testing.T) {
 		rr := server.serve(http.MethodPost, "/export/dogu/redmine")
 
 		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/data","exporterPort":7022}`, rr.Body.String())
+		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/export/redmine","exporterPort":7022}`, rr.Body.String())
 		assert.Equal(t, map[string]string{exportendpoint.LabelKey: "deployment.redmine"}, server.selector(t))
 	})
 
@@ -245,7 +245,7 @@ func TestMultinodeGetExportDogu(t *testing.T) {
 		rr := server.serve(http.MethodGet, "/export/dogu")
 
 		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/data","exporterPort":7022}`, rr.Body.String())
+		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/export/redmine","exporterPort":7022}`, rr.Body.String())
 	})
 
 	t.Run("Service that selects no V2 dogu is not found", func(t *testing.T) {

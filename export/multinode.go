@@ -63,7 +63,7 @@ func (m MultinodeExportModeProvider) GetExportDogu(ctx context.Context) (*doguEx
 
 	for _, claim := range inventory.Claims {
 		if source, ok := exportendpoint.SourceOf(claim); ok && source.ID == selected {
-			return &doguExport{Dogu: claim.OwnerName, VolumePath: dataVolumePath, ExporterPort: int(service.Spec.Ports[0].Port)}, nil
+			return &doguExport{Dogu: claim.OwnerName, VolumePath: exportendpoint.SourcePath(claim.PVCName), ExporterPort: int(service.Spec.Ports[0].Port)}, nil
 		}
 	}
 
@@ -74,7 +74,7 @@ func (m MultinodeExportModeProvider) GetExportDogu(ctx context.Context) (*doguEx
 // dogu doguName. The dogu must have exactly one endpoint; V3 dogus are
 // exported through the v2 API.
 func (m MultinodeExportModeProvider) SetExportDogu(ctx context.Context, doguName string) (*doguExport, error) {
-	endpointID, err := m.endpointOfV2Dogu(ctx, doguName)
+	endpointID, volumePath, err := m.endpointOfV2Dogu(ctx, doguName)
 	if err != nil {
 		return nil, err
 	}
@@ -84,29 +84,30 @@ func (m MultinodeExportModeProvider) SetExportDogu(ctx context.Context, doguName
 		return nil, err
 	}
 
-	return &doguExport{Dogu: doguName, VolumePath: dataVolumePath, ExporterPort: port}, nil
+	return &doguExport{Dogu: doguName, VolumePath: volumePath, ExporterPort: port}, nil
 }
 
-// endpointOfV2Dogu resolves the single export endpoint of a V2 dogu.
-func (m MultinodeExportModeProvider) endpointOfV2Dogu(ctx context.Context, doguName string) (string, error) {
+// endpointOfV2Dogu resolves the single export endpoint of a V2 dogu and the
+// directory in its sidecar that holds the data PVC.
+func (m MultinodeExportModeProvider) endpointOfV2Dogu(ctx context.Context, doguName string) (endpointID string, volumePath string, err error) {
 	inventory, err := m.discovery.InventoryForOwner(ctx, m.namespace, discovery.OwnerDogu, doguName)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	if len(inventory.Owners) == 0 {
-		return "", fmt.Errorf("dogu %q is not a migration source", doguName)
+		return "", "", fmt.Errorf("dogu %q is not a migration source", doguName)
 	}
 
 	if inventory.Owners[0].Category != discovery.DoguV2 {
-		return "", fmt.Errorf("dogu %q is a V3 dogu, export it through the v2 API", doguName)
+		return "", "", fmt.Errorf("dogu %q is a V3 dogu, export it through the v2 API", doguName)
 	}
 
 	var endpointIDs []string
 	for _, claim := range inventory.Claims {
 		source, ok := exportendpoint.SourceOf(claim)
 		if !ok {
-			return "", fmt.Errorf("no workload exports PVC %q of dogu %q", claim.PVCName, doguName)
+			return "", "", fmt.Errorf("no workload exports PVC %q of dogu %q", claim.PVCName, doguName)
 		}
 
 		if !slices.Contains(endpointIDs, source.ID) {
@@ -115,10 +116,11 @@ func (m MultinodeExportModeProvider) endpointOfV2Dogu(ctx context.Context, doguN
 	}
 
 	if len(endpointIDs) != 1 {
-		return "", fmt.Errorf("dogu %q has %d export endpoints, expected exactly one", doguName, len(endpointIDs))
+		return "", "", fmt.Errorf("dogu %q has %d export endpoints, expected exactly one", doguName, len(endpointIDs))
 	}
 
-	return endpointIDs[0], nil
+	// A V2 dogu has one data PVC, so its first claim is the only one.
+	return endpointIDs[0], exportendpoint.SourcePath(inventory.Claims[0].PVCName), nil
 }
 
 // GetExportMode reports the export mode as active exactly when every export
