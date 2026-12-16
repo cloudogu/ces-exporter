@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `GET /v2/export/mode` that reports whether all export Pods run with an exporter sidecar
   - `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` that switches the exporter Service to the source Pod of an export endpoint and returns the connection once its sidecar announces the endpoint ID in the SSH banner
 - [#77] the admission webhook passes each exporter sidecar its endpoint ID as `DOGU_NAME`, which the sidecar shows in its SSH banner, also for components
+- [#77] on Multinode, `v1` API (`/export/mode`, `/export/dogu`) uses the export provisioning of the admission webhook instead of the export mode of the dogu operator
+- [#77] the exporter Service initially selects no Pod by the endpoint label instead of `dogu.name`, and the gateway network policy admits all Pods with an export endpoint
 
 ## [v3.1.1] - 2026-11-10
 
