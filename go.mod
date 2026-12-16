@@ -8,12 +8,11 @@ require (
 	github.com/cloudogu/cesapp-lib v0.18.2
 	github.com/cloudogu/k8s-backup-lib v1.8.0
 	github.com/cloudogu/k8s-component-lib v1.14.0
-	github.com/cloudogu/k8s-dogu-lib/v2 v2.12.0
 	github.com/cloudogu/k8s-dogu-lib/v3 v3.4.0
 	github.com/cloudogu/k8s-registry-lib v1.0.0
+	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/moby/moby/api v1.53.0
 	github.com/moby/moby/client v0.2.2
-	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/stretchr/testify v1.11.1
 	go.etcd.io/etcd/client/v2 v2.305.27
 	k8s.io/api v0.35.1

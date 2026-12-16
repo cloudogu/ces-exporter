@@ -19,7 +19,6 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	bup "github.com/cloudogu/k8s-backup-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
-	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 )
@@ -34,10 +33,6 @@ const (
 
 type ecosystemComponentClient interface {
 	componentEcoClient.ComponentV1Alpha1Interface
-}
-
-type ecosystemDogusClient interface {
-	ecoSystemV2.EcoSystemV2Interface
 }
 
 type kubernetesClient interface {

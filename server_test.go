@@ -33,19 +33,14 @@ func Test_createServer(t *testing.T) {
 		cv1.EXPECT().ConfigMaps(mock.Anything).Return(nil)
 		cv1.EXPECT().PersistentVolumeClaims(mock.Anything).Return(nil)
 		cv1.EXPECT().Secrets("").Return(nil)
-		cv1.EXPECT().Services("").Return(nil)
 
 		componentClient := newMockEcosystemComponentClient(t)
 		componentClient.EXPECT().Components(mock.Anything).Return(nil)
-
-		doguClient := newMockEcosystemDogusClient(t)
-		doguClient.EXPECT().Dogus(mock.Anything).Return(nil)
 
 		provider, err := newMultinodeControllerProvider(conf)
 		require.NoError(t, err)
 
 		provider.componentClient = componentClient
-		provider.doguClient = doguClient
 		provider.client = cl
 		exCtx := server{
 			config:             &conf,
