@@ -34,6 +34,13 @@ const (
 	checkIntervalFactor = 2
 )
 
+const (
+	// maxCheckInterval caps the growing interval between two banner checks.
+	maxCheckInterval = 1 * time.Second
+	// endpointTimeout limits the whole wait for the endpoint to answer.
+	endpointTimeout = 10 * time.Second
+)
+
 // sshBannerPrefix starts the identification string of every SSH server (RFC 4253).
 const sshBannerPrefix = "SSH-"
 
@@ -66,16 +73,15 @@ func WithBackoff(firstCheck, maxInterval, timeout time.Duration) EndpointSwitchO
 }
 
 // NewEndpointSwitch creates the switch for one namespace. By default it waits
-// as long as for the dogu sidecar of the first API generation (10 x 1s), with
-// checks at most that interval apart.
+// up to endpointTimeout, with checks at most maxCheckInterval apart.
 func NewEndpointSwitch(namespace string, resources client.Client, opts ...EndpointSwitchOption) *EndpointSwitch {
 	s := &EndpointSwitch{
 		namespace:   namespace,
 		resources:   resources,
 		readBanner:  (&defaultSshBannerReader{}).readSSHBanner,
 		firstCheck:  firstCheckDelay,
-		maxInterval: waitTimeForDoguSidecar,
-		timeout:     time.Duration(getMaxTriesWaitForDoguSidecar()) * waitTimeForDoguSidecar,
+		maxInterval: maxCheckInterval,
+		timeout:     endpointTimeout,
 	}
 
 	for _, opt := range opts {

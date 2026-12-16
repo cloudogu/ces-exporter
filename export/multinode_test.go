@@ -2,381 +2,260 @@ package export
 
 import (
 	"context"
-	"fmt"
-	v2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestMNGetExportDogu(t *testing.T) {
-	t.Run("should return get export dogu", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-		doguClient := newMockDoguClient(t)
-		serviceClient := newMockServiceClient(t)
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
+// mnNamespace is the namespace the Multinode provider under test serves.
+const mnNamespace = "ecosystem"
 
-		serviceClient.EXPECT().Get(mock.Anything, mock.Anything, mock.Anything).Return(&corev1.Service{
-			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{
-					Port: 8080,
-				}},
-				Selector: map[string]string{"dogu.name": "test_A"},
-			},
-		}, nil)
-
-		dogu, _ := provider.GetExportDogu(context.Background())
-
-		require.Equal(t, 8080, dogu.ExporterPort)
-		require.Equal(t, "test_A", dogu.Dogu)
-		require.Equal(t, "/data", dogu.VolumePath)
-	})
-}
-func TestMNSetExportDogu(t *testing.T) {
-	testCtx := context.Background()
-	t.Run("should set export dogu", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-		doguClient := newMockDoguClient(t)
-		serviceClient := newMockServiceClient(t)
-		sshBannerReader := newMockSshBannerReader(t)
-		provider := &MultinodeExportModeProvider{
-			namespace:       "ecosystem",
-			configMaps:      configMaps,
-			doguclient:      doguClient,
-			serviceclient:   serviceClient,
-			sshBannerReader: sshBannerReader,
-		}
-
-		sshBannerReader.EXPECT().readSSHBanner("ces-loadbalancer.ecosystem.svc.cluster.local:8080").Return("SSH server test_B\n", nil).Once()
-		sshBannerReader.EXPECT().readSSHBanner("ces-loadbalancer.ecosystem.svc.cluster.local:8080").Return("SSH server test_A\n", nil).Once()
-
-		serviceClient.EXPECT().Get(mock.Anything, mock.Anything, mock.Anything).Return(&corev1.Service{
-			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{
-					Port: 8080,
-				}},
-				Selector: map[string]string{"dogu.name": "test_B"},
-			},
-		}, nil)
-		doguClient.EXPECT().Get(mock.Anything, "test_A", mock.Anything).Return(nil, nil)
-
-		serviceClient.EXPECT().Update(mock.Anything, mock.MatchedBy(func(service *corev1.Service) bool {
-			return service.Spec.Selector["dogu.name"] == "test_A"
-		}), mock.Anything).Return(nil, nil)
-
-		dogu, err := provider.SetExportDogu(testCtx, "test_A")
-
-		require.NoError(t, err)
-		require.Equal(t, 8080, dogu.ExporterPort)
-		require.Equal(t, "test_A", dogu.Dogu)
-		require.Equal(t, "/data", dogu.VolumePath)
-	})
-	t.Run("fail on error with service update", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-		doguClient := newMockDoguClient(t)
-		serviceClient := newMockServiceClient(t)
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		serviceClient.EXPECT().Get(mock.Anything, mock.Anything, mock.Anything).Return(&corev1.Service{
-			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{
-					Port: 8080,
-				}},
-				Selector: map[string]string{"dogu.name": "test_A"},
-			},
-		}, nil)
-		doguClient.EXPECT().Get(mock.Anything, "test_A", mock.Anything).Return(nil, nil)
-
-		serviceClient.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-
-		_, err := provider.SetExportDogu(context.Background(), "test_A")
-
-		require.Contains(t, err.Error(), "failed to update exporter service: testerror")
-	})
-	t.Run("fail on export non existent dogu", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-		doguClient := newMockDoguClient(t)
-		serviceClient := newMockServiceClient(t)
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		serviceClient.EXPECT().Get(mock.Anything, mock.Anything, mock.Anything).Return(&corev1.Service{
-			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{
-					Port: 8080,
-				}},
-				Selector: map[string]string{"dogu.name": "test_A"},
-			},
-		}, nil)
-		doguClient.EXPECT().Get(mock.Anything, "test_A", mock.Anything).Return(nil, fmt.Errorf("testerror"))
-
-		_, err := provider.SetExportDogu(context.Background(), "test_A")
-
-		require.Contains(t, err.Error(), "could not get dogu resource for current export dogu: testerror")
-	})
-	t.Run("should fail set export dogu for error waiting for sidecar", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-		doguClient := newMockDoguClient(t)
-		serviceClient := newMockServiceClient(t)
-		sshBannerReader := newMockSshBannerReader(t)
-		provider := &MultinodeExportModeProvider{
-			namespace:       "ecosystem",
-			configMaps:      configMaps,
-			doguclient:      doguClient,
-			serviceclient:   serviceClient,
-			sshBannerReader: sshBannerReader,
-		}
-
-		serviceClient.EXPECT().Get(mock.Anything, mock.Anything, mock.Anything).Return(&corev1.Service{
-			Spec: corev1.ServiceSpec{
-				Ports: []corev1.ServicePort{{
-					Port: 8080,
-				}},
-				Selector: map[string]string{"dogu.name": "test_A"},
-			},
-		}, nil)
-		doguClient.EXPECT().Get(mock.Anything, "test_A", mock.Anything).Return(nil, nil)
-
-		serviceClient.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil)
-
-		originalMaxTries := getMaxTriesWaitForDoguSidecar
-		getMaxTriesWaitForDoguSidecar = func() int {
-			return 0
-		}
-		defer func() {
-			getMaxTriesWaitForDoguSidecar = originalMaxTries
-		}()
-
-		_, err := provider.SetExportDogu(testCtx, "test_A")
-
-		require.Error(t, err)
-		require.ErrorContains(t, err, "failed to wait for endpoints to update: maxTries [0] reached while waiting for exporter-sidecar for dogu \"test_A\"")
-	})
+// ownerInventory answers Discovery queries from fixed owners and claims,
+// scoped by category and owner like Discovery.
+type ownerInventory struct {
+	discovery.Discovery
+	owners []discovery.Owner
+	claims []discovery.Claim
 }
 
-func TestMNGetExportMode(t *testing.T) {
-	t.Run("should return get export mode as false", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
+// Inventory selects the owners of the given categories, or all, with their claims.
+func (d ownerInventory) Inventory(_ context.Context, _ string, categories ...discovery.Category) (discovery.Inventory, error) {
+	var inventory discovery.Inventory
+	for _, owner := range d.owners {
+		if len(categories) == 0 || slices.Contains(categories, owner.Category) {
+			inventory.Owners = append(inventory.Owners, owner)
+			inventory.Claims = append(inventory.Claims, d.claimsOf(owner)...)
+		}
+	}
+	return inventory, nil
+}
 
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: false,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-				},
-			},
-		}, nil)
+// InventoryForOwner selects one owner with its claims, or nothing if it is absent.
+func (d ownerInventory) InventoryForOwner(_ context.Context, _ string, ownerType discovery.OwnerType, ownerName string) (discovery.Inventory, error) {
+	for _, owner := range d.owners {
+		if owner.Type == ownerType && owner.Name == ownerName {
+			return discovery.Inventory{Owners: []discovery.Owner{owner}, Claims: d.claimsOf(owner)}, nil
+		}
+	}
+	return discovery.Inventory{}, nil
+}
 
-		serviceClient := newMockServiceClient(t)
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
+// claimsOf selects the claims of one owner.
+func (d ownerInventory) claimsOf(owner discovery.Owner) []discovery.Claim {
+	var claims []discovery.Claim
+	for _, claim := range d.claims {
+		if claim.OwnerType == owner.Type && claim.OwnerName == owner.Name {
+			claims = append(claims, claim)
+		}
+	}
+	return claims
+}
 
-		mode, _ := provider.GetExportMode(context.Background())
+// fixedModeStatus answers the readiness check with a fixed result.
+type fixedModeStatus struct {
+	status ModeStatus
+	err    error
+}
 
-		require.Equal(t, false, mode.IsActive)
+// Status returns the fixed readiness result.
+func (m fixedModeStatus) Status(context.Context) (ModeStatus, error) {
+	return m.status, m.err
+}
+
+var (
+	redmine = discovery.Owner{Type: discovery.OwnerDogu, Name: "redmine", Category: discovery.DoguV2}
+	nexus   = discovery.Owner{Type: discovery.OwnerDogu, Name: "nexus", Category: discovery.DoguV3}
+	idp     = discovery.Owner{Type: discovery.OwnerComponent, Name: "k8s-lop-idp", Category: discovery.Component}
+)
+
+// claimOfWorkload is a claim of owner that one workload uses.
+func claimOfWorkload(owner discovery.Owner, pvc, kind, workload string, ordinal *int32) discovery.Claim {
+	return discovery.Claim{
+		ClaimKey:  discovery.ClaimKey{OwnerType: owner.Type, OwnerName: owner.Name, PVCName: pvc},
+		Workloads: []discovery.ClaimWorkload{{Workload: discovery.ResourceRef{Kind: kind, Name: workload}, Ordinal: ordinal}},
+	}
+}
+
+// mnFixture serves the v1 export routes of a Multinode instance.
+type mnFixture struct {
+	owners []discovery.Owner
+	claims []discovery.Claim
+	mode   fixedModeStatus
+	// selected is the endpoint ID the exporter Service selects at start; empty
+	// keeps the initial selector of the Helm chart.
+	selected string
+	// sidecars are the endpoint IDs whose sidecars run and announce their ID in
+	// the SSH banner.
+	sidecars []string
+}
+
+// mnServer serves the routes of one fixture against one cluster.
+type mnServer struct {
+	mux     *http.ServeMux
+	cluster client.Client
+}
+
+// start builds the cluster and registers the v1 export routes like the server.
+func (f mnFixture) start(t *testing.T) mnServer {
+	t.Helper()
+	selected := f.selected
+	if selected == "" {
+		selected = "none"
+	}
+	service := &corev1.Service{
+		Namespace: mnNamespace, Name: cesDoguExporter,
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{exportendpoint.LabelKey: selected},
+			Ports:    []corev1.ServicePort{{Name: "7022", Port: 7022}},
+		},
+	}
+	cluster := fake.NewClientBuilder().WithObjects(service).Build()
+	server := mnServer{cluster: cluster}
+	gateway := func(string) (string, error) {
+		selected := server.selector(t)[exportendpoint.LabelKey]
+		if !slices.Contains(f.sidecars, selected) {
+			return "", errors.New("connection refused")
+		}
+		return "SSH-2.0-OpenSSH_10.0 " + selected + "\r\n", nil
+	}
+	endpoints := NewEndpointSwitch(mnNamespace, cluster, WithBannerReader(gateway), WithBackoff(time.Millisecond, 5*time.Millisecond, 100*time.Millisecond))
+	provider := NewMultinodeExportModeProvider(mnNamespace, ownerInventory{owners: f.owners, claims: f.claims}, cluster, f.mode, endpoints)
+	controller := NewController(provider)
+	server.mux = http.NewServeMux()
+	server.mux.HandleFunc("GET /export/dogu", controller.GetExportDogu)
+	server.mux.HandleFunc("POST /export/dogu/{doguName}", controller.SetExportDogu)
+	server.mux.HandleFunc("GET /export/mode", controller.GetExportMode)
+	return server
+}
+
+// serve sends one request to the routes.
+func (s mnServer) serve(method, target string) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	s.mux.ServeHTTP(rr, httptest.NewRequest(method, target, nil))
+	return rr
+}
+
+// selector reads the current selector of the exporter Service.
+func (s mnServer) selector(t *testing.T) map[string]string {
+	t.Helper()
+	var service corev1.Service
+	require.NoError(t, s.cluster.Get(t.Context(), client.ObjectKey{Namespace: mnNamespace, Name: cesDoguExporter}, &service))
+	return service.Spec.Selector
+}
+
+func TestMultinodeGetExportMode(t *testing.T) {
+	t.Run("is active exactly when the readiness check reports active", func(t *testing.T) {
+		for state, body := range map[ModeState]string{ModeActive: `{"isActive":true}`, ModeInactive: `{"isActive":false}`} {
+			server := mnFixture{mode: fixedModeStatus{status: ModeStatus{State: state, Reason: "any"}}}.start(t)
+
+			rr := server.serve(http.MethodGet, "/export/mode")
+
+			assert.Equal(t, http.StatusOK, rr.Code, state)
+			assert.JSONEq(t, body, rr.Body.String(), state)
+		}
 	})
-	t.Run("should return get export mode as true", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
 
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: true,
-						Health:     v2.AvailableHealthStatus,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: true,
-						Health:     v2.AvailableHealthStatus,
-					},
-				},
-			},
-		}, nil)
+	t.Run("failing readiness check is an internal error", func(t *testing.T) {
+		server := mnFixture{mode: fixedModeStatus{err: errors.New("list Pods: forbidden")}}.start(t)
 
-		serviceClient := newMockServiceClient(t)
+		rr := server.serve(http.MethodGet, "/export/mode")
 
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		mode, _ := provider.GetExportMode(context.Background())
-
-		require.Equal(t, true, mode.IsActive)
-	})
-	t.Run("should return error on export mode", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-
-		serviceClient := newMockServiceClient(t)
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		_, err := provider.GetExportMode(context.Background())
-
-		require.Contains(t, "error getting dogu list: testerror", err.Error())
-	})
-	t.Run("should return get export mode as false when exportMode-status is false", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: true,
-						Health:     v2.AvailableHealthStatus,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: false,
-						Health:     v2.AvailableHealthStatus,
-					},
-				},
-			},
-		}, nil)
-
-		serviceClient := newMockServiceClient(t)
-
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		mode, _ := provider.GetExportMode(context.Background())
-
-		require.False(t, mode.IsActive)
-	})
-
-	t.Run("should return get export mode as false when dogu is unhealthy", func(t *testing.T) {
-		configMaps := newMockConfigMaps(t)
-
-		doguClient := newMockDoguClient(t)
-		doguClient.EXPECT().List(mock.Anything, mock.Anything).Return(&v2.DoguList{
-			Items: []v2.Dogu{
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_A",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: true,
-						Health:     v2.AvailableHealthStatus,
-					},
-				},
-				{
-					Spec: v2.DoguSpec{
-						Name:       "test_B",
-						ExportMode: true,
-					},
-					Status: v2.DoguStatus{
-						ExportMode: true,
-						Health:     v2.UnavailableHealthStatus,
-					},
-				},
-			},
-		}, nil)
-
-		serviceClient := newMockServiceClient(t)
-
-		provider := NewMultinodeExportModeProvider("ecosystem", configMaps, doguClient, serviceClient)
-
-		mode, _ := provider.GetExportMode(context.Background())
-
-		require.False(t, mode.IsActive)
+		assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	})
 }
 
-func Test_waitForDoguSidecar(t *testing.T) {
-	t.Run("should fail after repeated TCP errors", func(t *testing.T) {
-		address := "test:7022"
-		mockBannerReader := newMockSshBannerReader(t)
-		mockBannerReader.EXPECT().readSSHBanner(address).Return("", fmt.Errorf("dial tcp: i/o timeout")).Twice()
-		m := &MultinodeExportModeProvider{sshBannerReader: mockBannerReader}
+func TestMultinodeSetExportDogu(t *testing.T) {
+	owners := []discovery.Owner{redmine, nexus, idp}
+	claims := []discovery.Claim{
+		claimOfWorkload(redmine, "redmine", "Deployment", "redmine", nil),
+		claimOfWorkload(nexus, "data-nexus-0", "StatefulSet", "nexus", ptr.To[int32](0)),
+	}
 
-		err := m.waitForDoguSidecar(address, "ldap", 2, 0)
-		require.ErrorContains(t, err, "maxTries [2] reached")
+	t.Run("switches the exporter Service to the endpoint of the V2 dogu", func(t *testing.T) {
+		server := mnFixture{owners: owners, claims: claims, sidecars: []string{"deployment.redmine"}}.start(t)
+
+		rr := server.serve(http.MethodPost, "/export/dogu/redmine")
+
+		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/data","exporterPort":7022}`, rr.Body.String())
+		assert.Equal(t, map[string]string{exportendpoint.LabelKey: "deployment.redmine"}, server.selector(t))
 	})
 
-	t.Run("should wait for sidecar", func(t *testing.T) {
-		address := "test:7022"
-		mockBannerReader := newMockSshBannerReader(t)
-		mockBannerReader.EXPECT().readSSHBanner(address).RunAndReturn(func(addr string) (string, error) {
-			return "SSH server ldap\n", nil
-		})
+	t.Run("dogu that cannot be exported through the first API generation is an error", func(t *testing.T) {
+		twoEndpoints := append(slices.Clone(claims), claimOfWorkload(redmine, "redmine-cache", "StatefulSet", "redmine-cache", ptr.To[int32](0)))
+		for _, tc := range []struct {
+			name    string
+			claims  []discovery.Claim
+			target  string
+			message string
+		}{
+			{"unknown dogu", claims, "/export/dogu/unknown", `dogu \"unknown\" is not a migration source`},
+			{"V3 dogu", claims, "/export/dogu/nexus", `dogu \"nexus\" is a V3 dogu, export it through the v2 API`},
+			{"component", claims, "/export/dogu/k8s-lop-idp", `dogu \"k8s-lop-idp\" is not a migration source`},
+			{"V2 dogu without PVC", nil, "/export/dogu/redmine", `dogu \"redmine\" has 0 export endpoints, expected exactly one`},
+			{"V2 dogu with several endpoints", twoEndpoints, "/export/dogu/redmine", `dogu \"redmine\" has 2 export endpoints, expected exactly one`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := mnFixture{owners: owners, claims: tc.claims, sidecars: []string{"deployment.redmine"}}.start(t)
 
-		m := &MultinodeExportModeProvider{
-			sshBannerReader: mockBannerReader,
+				rr := server.serve(http.MethodPost, tc.target)
+
+				assert.Equal(t, http.StatusInternalServerError, rr.Code)
+				assert.Contains(t, rr.Body.String(), tc.message)
+				assert.Equal(t, map[string]string{exportendpoint.LabelKey: "none"}, server.selector(t))
+			})
 		}
-
-		err := m.waitForDoguSidecar(address, "ldap", 10, 10*time.Millisecond)
-		require.NoError(t, err)
 	})
 
-	t.Run("should continue waiting for sidecar on error", func(t *testing.T) {
-		address := "test:7022"
-		mockBannerReader := newMockSshBannerReader(t)
-		i := 0
-		mockBannerReader.EXPECT().readSSHBanner(address).RunAndReturn(func(addr string) (string, error) {
-			i++
-			assert.Less(t, i, 4)
+	t.Run("sidecar that does not answer is an error", func(t *testing.T) {
+		server := mnFixture{owners: owners, claims: claims}.start(t)
 
-			if i == 1 {
-				return "", assert.AnError
-			}
-			if i == 2 {
-				return "SSH server otherDogu\n", nil
-			}
+		rr := server.serve(http.MethodPost, "/export/dogu/redmine")
 
-			return "SSH server ldap\n", nil
-		})
+		assert.Equal(t, http.StatusInternalServerError, rr.Code)
+		assert.Contains(t, rr.Body.String(), "export endpoint is not ready")
+		assert.NotContains(t, rr.Body.String(), "exporterPort")
+	})
+}
 
-		m := &MultinodeExportModeProvider{
-			sshBannerReader: mockBannerReader,
-		}
+func TestMultinodeGetExportDogu(t *testing.T) {
+	owners := []discovery.Owner{redmine, nexus, idp}
+	claims := []discovery.Claim{
+		claimOfWorkload(redmine, "redmine", "Deployment", "redmine", nil),
+		claimOfWorkload(nexus, "data-nexus-0", "StatefulSet", "nexus", ptr.To[int32](0)),
+		claimOfWorkload(idp, "idp-db", "StatefulSet", "idp-db", ptr.To[int32](0)),
+	}
 
-		err := m.waitForDoguSidecar(address, "ldap", 3, 10*time.Millisecond)
-		require.NoError(t, err)
+	t.Run("returns the V2 dogu the exporter Service is switched to", func(t *testing.T) {
+		server := mnFixture{owners: owners, claims: claims, sidecars: []string{"deployment.redmine"}}.start(t)
+		require.Equal(t, http.StatusOK, server.serve(http.MethodPost, "/export/dogu/redmine").Code)
+
+		rr := server.serve(http.MethodGet, "/export/dogu")
+
+		assert.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.JSONEq(t, `{"dogu":"redmine","volumePath":"/data","exporterPort":7022}`, rr.Body.String())
 	})
 
-	t.Run("should wait for max retries", func(t *testing.T) {
-		address := "test:7022"
-		mockBannerReader := newMockSshBannerReader(t)
-		mockBannerReader.EXPECT().readSSHBanner(address).RunAndReturn(func(addr string) (string, error) {
-			return "SSH server otherDogu\n", nil
-		})
+	t.Run("Service that selects no V2 dogu is not found", func(t *testing.T) {
+		for _, selected := range []string{"", "statefulset.nexus.0", "statefulset.idp-db.0"} {
+			server := mnFixture{owners: owners, claims: claims, selected: selected}.start(t)
 
-		m := &MultinodeExportModeProvider{
-			sshBannerReader: mockBannerReader,
+			rr := server.serve(http.MethodGet, "/export/dogu")
+
+			assert.Equal(t, http.StatusNotFound, rr.Code, selected)
+			assert.Contains(t, rr.Body.String(), "selects no V2 dogu", selected)
 		}
-
-		err := m.waitForDoguSidecar(address, "ldap", 3, 10*time.Millisecond)
-		require.Error(t, err)
-		assert.ErrorContains(t, err, "maxTries [3] reached while waiting for exporter-sidecar for dogu \"ldap\"")
 	})
 }

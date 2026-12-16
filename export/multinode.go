@@ -3,147 +3,131 @@ package export
 import (
 	"context"
 	"fmt"
-	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
-	apiCorev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	"log/slog"
-	"net"
-	"strings"
-	"time"
+	"slices"
+
+	"github.com/cloudogu/ces-exporter/discovery"
+	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	cesDoguExporter            = "ces-exporter-dogu-exporter"
-	cesLoadBalancer            = "ces-loadbalancer"
-	maxTriesWaitForDoguSidecar = 10
-	waitTimeForDoguSidecar     = 1 * time.Second
+	cesDoguExporter = "ces-exporter-dogu-exporter"
+	cesLoadBalancer = "ces-loadbalancer"
 )
 
-var getMaxTriesWaitForDoguSidecar = func() int {
-	return maxTriesWaitForDoguSidecar
+// modeStatusReader reports whether every export Pod runs with an exporter sidecar.
+type modeStatusReader interface {
+	Status(ctx context.Context) (ModeStatus, error)
 }
 
-type configMaps interface {
-	corev1.ConfigMapInterface
+// endpointSelector points the exporter Service at the source Pod of an export
+// endpoint and returns the exporter port once its sidecar answers.
+type endpointSelector interface {
+	Select(ctx context.Context, endpointID string) (int, error)
 }
 
-type doguClient interface {
-	Get(ctx context.Context, name string, opts metav1.GetOptions) (*doguv2.Dogu, error)
-	List(ctx context.Context, opts metav1.ListOptions) (*doguv2.DoguList, error)
-	Update(ctx context.Context, dogu *doguv2.Dogu, opts metav1.UpdateOptions) (*doguv2.Dogu, error)
-}
-
-type serviceClient interface {
-	Get(ctx context.Context, name string, opts metav1.GetOptions) (*apiCorev1.Service, error)
-	Update(ctx context.Context, service *apiCorev1.Service, opts metav1.UpdateOptions) (*apiCorev1.Service, error)
-}
-
-type sshBannerReader interface {
-	readSSHBanner(address string) (string, error)
-}
-
+// MultinodeExportModeProvider serves the first API generation on Multinode
+// sources through the export provisioning of the admission webhook: V2 dogus
+// are exported by their single export endpoint.
 type MultinodeExportModeProvider struct {
-	namespace       string
-	configMaps      configMaps
-	doguclient      doguClient
-	serviceclient   serviceClient
-	sshBannerReader sshBannerReader
+	namespace string
+	discovery discovery.Discovery
+	services  client.Reader
+	mode      modeStatusReader
+	endpoints endpointSelector
 }
 
-func NewMultinodeExportModeProvider(namespace string, configMaps configMaps, ecosystemDoguClient doguClient, serviceClient serviceClient) *MultinodeExportModeProvider {
-	return &MultinodeExportModeProvider{
-		namespace:       namespace,
-		configMaps:      configMaps,
-		doguclient:      ecosystemDoguClient,
-		serviceclient:   serviceClient,
-		sshBannerReader: &defaultSshBannerReader{},
-	}
+// NewMultinodeExportModeProvider creates the provider for one namespace.
+func NewMultinodeExportModeProvider(namespace string, discover discovery.Discovery, services client.Reader, mode modeStatusReader, endpoints endpointSelector) *MultinodeExportModeProvider {
+	return &MultinodeExportModeProvider{namespace: namespace, discovery: discover, services: services, mode: mode, endpoints: endpoints}
 }
 
-// GetExportDogu gets the dogu.name currently set in the ces-exporter-dogu-exporter service
+// GetExportDogu returns the V2 dogu whose export endpoint the exporter Service
+// selects. A Service that selects no endpoint of a V2 dogu is an error.
 func (m MultinodeExportModeProvider) GetExportDogu(ctx context.Context) (*doguExport, error) {
-	service, _ := m.serviceclient.Get(ctx, cesDoguExporter, metav1.GetOptions{})
-	doguName := service.Spec.Selector[doguv2.DoguLabelName]
-	port := service.Spec.Ports[0]
-
-	dE := &doguExport{
-		Dogu:         doguName,
-		VolumePath:   dataVolumePath,
-		ExporterPort: int(port.Port),
+	var service corev1.Service
+	if err := m.services.Get(ctx, client.ObjectKey{Namespace: m.namespace, Name: cesDoguExporter}, &service); err != nil {
+		return nil, fmt.Errorf("get Service %q: %w", cesDoguExporter, err)
 	}
-	return dE, nil
+
+	if len(service.Spec.Ports) == 0 {
+		return nil, fmt.Errorf("service %q has no port", cesDoguExporter)
+	}
+
+	selected := service.Spec.Selector[exportendpoint.LabelKey]
+	inventory, err := m.discovery.Inventory(ctx, m.namespace, discovery.DoguV2)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, claim := range inventory.Claims {
+		if source, ok := exportendpoint.SourceOf(claim); ok && source.ID == selected {
+			return &doguExport{Dogu: claim.OwnerName, VolumePath: dataVolumePath, ExporterPort: int(service.Spec.Ports[0].Port)}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("service %q selects no V2 dogu, but endpoint %q", cesDoguExporter, selected)
 }
 
-// SetExportDogu sets the given dogu as dogu.name in the ces-exporter-dogu-exporter service
+// SetExportDogu switches the exporter Service to the export endpoint of the V2
+// dogu doguName. The dogu must have exactly one endpoint; V3 dogus are
+// exported through the v2 API.
 func (m MultinodeExportModeProvider) SetExportDogu(ctx context.Context, doguName string) (*doguExport, error) {
-	service, _ := m.serviceclient.Get(ctx, cesDoguExporter, metav1.GetOptions{})
-	service.Spec.Selector[doguv2.DoguLabelName] = doguName
-	port := service.Spec.Ports[0]
-
-	_, err := m.doguclient.Get(ctx, doguName, metav1.GetOptions{})
+	endpointID, err := m.endpointOfV2Dogu(ctx, doguName)
 	if err != nil {
-		return nil, fmt.Errorf("could not get dogu resource for current export dogu: %w", err)
+		return nil, err
 	}
 
-	_, err = m.serviceclient.Update(ctx, service, metav1.UpdateOptions{})
+	port, err := m.endpoints.Select(ctx, endpointID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to update exporter service: %w", err)
+		return nil, err
 	}
 
-	// Check through the in-cluster gateway, which routes to the selected sidecar.
-	// The returned port still tells the importer where to connect externally.
-	internalExporterAddress := net.JoinHostPort(fmt.Sprintf("%s.%s.svc.cluster.local", cesLoadBalancer, m.namespace), fmt.Sprint(port.Port))
-	if err := m.waitForDoguSidecar(internalExporterAddress, doguName, getMaxTriesWaitForDoguSidecar(), waitTimeForDoguSidecar); err != nil {
-		return nil, fmt.Errorf("failed to wait for endpoints to update: %w", err)
-	}
-
-	dE := &doguExport{
-		Dogu:         doguName,
-		VolumePath:   dataVolumePath,
-		ExporterPort: int(port.Port),
-	}
-	return dE, nil
+	return &doguExport{Dogu: doguName, VolumePath: dataVolumePath, ExporterPort: port}, nil
 }
 
-// waitForDoguSidecar tries to connect to the SSH server through the exposed port
-// and tries up to maxTries for the SSH banner to contain the doguName substring.
-func (m MultinodeExportModeProvider) waitForDoguSidecar(address string, doguName string, maxTries int, waitTime time.Duration) error {
-	slog.Debug("start waiting for exporter-sidecar for dogu", "dogu", doguName, "address", address)
-	for i := 0; i < maxTries; i++ {
-		banner, err := m.sshBannerReader.readSSHBanner(address)
-		if err != nil {
-			slog.Debug("failed to get ssh-banner, retrying...", "dogu", doguName, "error", err)
-			time.Sleep(waitTime)
-			continue
-		}
-
-		if strings.Contains(banner, doguName) {
-			slog.Debug("successfully found exporter-sidecar for dogu", "dogu", doguName, "address", address)
-			return nil
-		}
-
-		slog.Debug("ssh-banner did not match dogu-name, retrying...", "banner", banner, "dogu", doguName)
-		time.Sleep(waitTime)
+// endpointOfV2Dogu resolves the single export endpoint of a V2 dogu.
+func (m MultinodeExportModeProvider) endpointOfV2Dogu(ctx context.Context, doguName string) (string, error) {
+	inventory, err := m.discovery.InventoryForOwner(ctx, m.namespace, discovery.OwnerDogu, doguName)
+	if err != nil {
+		return "", err
 	}
 
-	return fmt.Errorf("maxTries [%d] reached while waiting for exporter-sidecar for dogu %q", maxTries, doguName)
+	if len(inventory.Owners) == 0 {
+		return "", fmt.Errorf("dogu %q is not a migration source", doguName)
+	}
+
+	if inventory.Owners[0].Category != discovery.DoguV2 {
+		return "", fmt.Errorf("dogu %q is a V3 dogu, export it through the v2 API", doguName)
+	}
+
+	var endpointIDs []string
+	for _, claim := range inventory.Claims {
+		source, ok := exportendpoint.SourceOf(claim)
+		if !ok {
+			return "", fmt.Errorf("no workload exports PVC %q of dogu %q", claim.PVCName, doguName)
+		}
+
+		if !slices.Contains(endpointIDs, source.ID) {
+			endpointIDs = append(endpointIDs, source.ID)
+		}
+	}
+
+	if len(endpointIDs) != 1 {
+		return "", fmt.Errorf("dogu %q has %d export endpoints, expected exactly one", doguName, len(endpointIDs))
+	}
+
+	return endpointIDs[0], nil
 }
 
+// GetExportMode reports the export mode as active exactly when every export
+// Pod runs with an exporter sidecar.
 func (m MultinodeExportModeProvider) GetExportMode(ctx context.Context) (*exportModeStatus, error) {
-	dogus, err := m.doguclient.List(ctx, metav1.ListOptions{})
-
+	status, err := m.mode.Status(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("error getting dogu list: %s", err)
+		return nil, err
 	}
 
-	for _, d := range dogus.Items {
-		if !d.Status.ExportMode || d.Status.Health != doguv2.AvailableHealthStatus {
-			// if just one dogu is not in export mode, the global export-mode-status is false
-			return &exportModeStatus{IsActive: false}, nil
-		}
-	}
-
-	// since we did not step out until now - the global export-mode-status is true
-	return &exportModeStatus{IsActive: true}, nil
+	return &exportModeStatus{IsActive: status.State == ModeActive}, nil
 }
