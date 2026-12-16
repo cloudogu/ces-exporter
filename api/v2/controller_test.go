@@ -342,13 +342,13 @@ func TestGetOwnerExports(t *testing.T) {
 	})
 }
 
-// exporterService is the Service in front of the exporter sidecars, still
-// selecting Pods by dogu name as the Helm chart created it.
+// exporterService is the Service in front of the exporter sidecars, selecting
+// no Pod as the Helm chart creates it.
 func exporterService() *corev1.Service {
 	return &corev1.Service{
 		Namespace: testNamespace, Name: "ces-exporter-dogu-exporter",
 		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{"dogu.name": "not_defined"},
+			Selector: map[string]string{exportendpoint.LabelKey: "none"},
 			Ports:    []corev1.ServicePort{{Name: "7022", Port: 7022}},
 		},
 	}
@@ -412,7 +412,7 @@ func TestSelectExportEndpoint(t *testing.T) {
 			assert.Equal(t, http.StatusNotFound, rr.Code, target)
 			assert.Contains(t, rr.Body.String(), "is no export endpoint of dogu", target)
 		}
-		assert.Equal(t, map[string]string{"dogu.name": "not_defined"}, server.selector(t))
+		assert.Equal(t, map[string]string{exportendpoint.LabelKey: "none"}, server.selector(t))
 	})
 
 	t.Run("source Pod whose sidecar never answers times out as unavailable", func(t *testing.T) {

@@ -4,12 +4,10 @@
 package v2
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/cloudogu/ces-exporter/discovery"
@@ -17,12 +15,8 @@ import (
 	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-// kindStatefulSet is the workload kind whose replicas own separate claims.
-const kindStatefulSet = "StatefulSet"
 
 // exportModeReader reports whether the webhook export mode is ready.
 type exportModeReader interface {
@@ -208,19 +202,18 @@ func (c *Controller) ownerExports(ctx context.Context, ownerType discovery.Owner
 
 	exports := make([]claimExport, 0, len(inventory.Claims))
 	for _, claim := range inventory.Claims {
-		if len(claim.Workloads) == 0 {
+		source, ok := exportendpoint.SourceOf(claim)
+		if !ok {
 			return nil, fmt.Errorf("%w PVC %q of %s %q", errNoExportingWorkload, claim.PVCName, claim.OwnerType, claim.OwnerName)
 		}
 
-		source := exportingWorkload(claim.Workloads)
-		ordinal := sourceOrdinal(source)
 		exports = append(exports, claimExport{
 			OwnerType:  claim.OwnerType,
 			OwnerName:  claim.OwnerName,
 			PVCName:    claim.PVCName,
 			Workload:   source.Workload,
-			Ordinal:    ordinal,
-			EndpointID: exportendpoint.ID(source.Workload, ordinal),
+			Ordinal:    source.Ordinal,
+			EndpointID: source.ID,
 			SourcePath: exportendpoint.SourcePath(claim.PVCName),
 		})
 	}
@@ -292,31 +285,4 @@ func (c *Controller) endpointOf(ctx context.Context, ownerType discovery.OwnerTy
 	}
 
 	return pvcs, nil
-}
-
-// exportingWorkload chooses the workload that exports a claim used by several
-// workloads. The first by kind and name keeps the choice stable across requests.
-func exportingWorkload(workloads []discovery.ClaimWorkload) discovery.ClaimWorkload {
-	return slices.MinFunc(workloads, func(a, b discovery.ClaimWorkload) int {
-		return cmp.Or(
-			cmp.Compare(a.Workload.Kind, b.Workload.Kind),
-			cmp.Compare(a.Workload.Name, b.Workload.Name),
-		)
-	})
-}
-
-// sourceOrdinal names the StatefulSet replica that exports a claim. A claim
-// mounted explicitly instead of from a claim template is exported by replica 0;
-// StatefulSets whose ordinals start elsewhere are not supported for such
-// claims. Deployment replicas share one endpoint and have no ordinal.
-func sourceOrdinal(source discovery.ClaimWorkload) *int32 {
-	if source.Workload.Kind != kindStatefulSet {
-		return nil
-	}
-
-	if source.Ordinal != nil {
-		return source.Ordinal
-	}
-
-	return ptr.To[int32](0)
 }
