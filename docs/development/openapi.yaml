@@ -51,6 +51,10 @@ paths:
   /export/dogu/{doguName}:
     get:
       summary: Gets info of the currently prepared dogu for export
+      description: |
+        On Multinode, returns the V2 dogu whose export endpoint the exporter
+        Service selects (provisioning through the admission webhook). If the
+        Service selects no endpoint of a V2 dogu, it answers with 404.
       parameters:
         - in: path
           name: doguName
@@ -77,13 +81,20 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 code: 404
-                message: "Not Found message"
+                message: 'failed to get export dogu: service "ces-exporter-dogu-exporter" selects no V2 dogu, but endpoint "none"'
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"    
     post:
       summary: Prepares the given dogu for export
+      description: |
+        On Multinode, switches the exporter Service to the export endpoint of
+        the V2 dogu and answers once its sidecar announces the endpoint in the SSH
+        banner. The dogu must be a V2 dogu with exactly one export endpoint;
+        an unknown dogu, a V3 dogu, a dogu with several or no endpoints, and a
+        sidecar that does not answer within 10 s answer with 500. Export V3
+        dogus and components through the v2 API.
       tags: [Export Dogu]
       parameters:
         - in: path
@@ -105,11 +116,21 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: The dogu cannot be exported through this route, or its sidecar did not answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 500
+                message: 'failed to set export dogu: dogu "nexus" is a V3 dogu, export it through the v2 API'
 
   /export/mode:
     get:
       summary: Gets whether the export-mode is active in this ecosystem instance
+      description: |
+        On Multinode, isActive is true exactly when GET /v2/export/mode reports
+        "active" (provisioning through the admission webhook).
       tags: [ Export-Mode ]
       responses:
         "200":
