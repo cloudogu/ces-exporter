@@ -2,10 +2,12 @@ package exportwebhook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/cloudogu/ces-exporter/discovery"
@@ -248,4 +250,127 @@ func admit(t *testing.T, handler http.Handler, request *admissionv1.AdmissionReq
 	require.Equal(t, request.UID, result.Response.UID)
 	require.True(t, result.Response.Allowed)
 	return result.Response
+}
+
+func TestAdmissionRejectsMalformedReviews(t *testing.T) {
+	handler := NewHandler(Config{}, nil, nil)
+	for _, tc := range []struct {
+		name, method, body string
+		wantCode           int
+	}{
+		{name: "GET", method: http.MethodGet, wantCode: http.StatusMethodNotAllowed},
+		{name: "invalid JSON", method: http.MethodPost, body: "{", wantCode: http.StatusBadRequest},
+		{name: "missing request", method: http.MethodPost, body: "{}", wantCode: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(tc.method, Path, strings.NewReader(tc.body)))
+			require.Equal(t, tc.wantCode, recorder.Code)
+		})
+	}
+}
+
+type admissionDiscovery struct {
+	discovery.Discovery
+	selection discovery.PodSelection
+	err       error
+}
+
+func (d admissionDiscovery) ResolvePod(context.Context, *corev1.Pod, ...discovery.Category) (discovery.PodSelection, error) {
+	return d.selection, d.err
+}
+
+func TestAdmissionAllowsPodsWithoutPatchOnMutationFailure(t *testing.T) {
+	const namespace = "ecosystem"
+	const keyName = "importer-key"
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-0"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+			Volumes:    []corev1.Volume{{Name: "data"}},
+		},
+	}
+	raw, err := json.Marshal(pod)
+	require.NoError(t, err)
+
+	selected := discovery.PodSelection{
+		Workload: &discovery.ResourceRef{Kind: "StatefulSet", Name: "app"},
+		Volumes:  []discovery.PodVolume{{VolumeName: "data", ClaimKey: discovery.ClaimKey{PVCName: "data"}}},
+	}
+
+	for _, tc := range []struct {
+		name        string
+		editRequest func(*admissionv1.AdmissionRequest)
+		editPod     func(*corev1.Pod)
+		discover    admissionDiscovery
+		key         *corev1.ConfigMap
+		wantWarning bool
+	}{
+		{name: "ignore updates", editRequest: func(r *admissionv1.AdmissionRequest) { r.Operation = admissionv1.Update }},
+		{name: "ignore other namespaces", editRequest: func(r *admissionv1.AdmissionRequest) { r.Namespace = "other" }},
+		{name: "invalid pod payload", editRequest: func(r *admissionv1.AdmissionRequest) { r.Object.Raw = []byte(`{"spec":"bad"}`) }, wantWarning: true},
+		{name: "conflicting pod namespace", editPod: func(p *corev1.Pod) { p.Namespace = "other" }, wantWarning: true},
+		{name: "discovery failure", discover: admissionDiscovery{err: errors.New("list workloads forbidden")}, wantWarning: true},
+		{name: "workload missing from discovery", discover: admissionDiscovery{selection: discovery.PodSelection{Volumes: selected.Volumes}}, wantWarning: true},
+		{name: "absent public key", discover: admissionDiscovery{selection: selected}, wantWarning: true},
+		{name: "blank public key", discover: admissionDiscovery{selection: selected}, key: &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: keyName}, Data: map[string]string{"key": "  "},
+		}, wantWarning: true},
+		{name: "reserved sidecar name", discover: admissionDiscovery{selection: selected}, editPod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Name = sidecarName
+		}, wantWarning: true},
+		{name: "reserved volume name", discover: admissionDiscovery{selection: selected}, editPod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: keyVolumeName})
+		}, wantWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := []runtime.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: ModeConfigMapName},
+				Data:       map[string]string{ExportModeDataKey: "true"},
+			}}
+			if tc.key != nil {
+				objects = append(objects, tc.key)
+			}
+			client := kubefake.NewSimpleClientset(objects...)
+			handler := NewHandler(Config{Namespace: namespace, PublicKeyConfigMap: keyName, PublicKeyDataKey: "key"}, client.CoreV1().ConfigMaps(namespace), tc.discover)
+			request := &admissionv1.AdmissionRequest{
+				UID: "admission", Operation: admissionv1.Create, Namespace: namespace,
+				Resource: metav1.GroupVersionResource{Version: "v1", Resource: "pods"},
+				Object:   runtime.RawExtension{Raw: raw},
+			}
+			if tc.editRequest != nil {
+				tc.editRequest(request)
+			}
+			if tc.editPod != nil {
+				inputPod := pod.DeepCopy()
+				tc.editPod(inputPod)
+				input, err := json.Marshal(inputPod)
+				require.NoError(t, err)
+				request.Object.Raw = input
+			}
+			response := admit(t, handler, request)
+			require.Empty(t, response.Patch)
+			require.Nil(t, response.PatchType)
+			if tc.wantWarning {
+				require.Equal(t, []string{"export sidecar injection failed; inspect ces-exporter logs"}, response.Warnings)
+				return
+			}
+			require.Empty(t, response.Warnings)
+			require.Empty(t, client.Actions())
+		})
+	}
+}
+
+func TestHasInjectedSidecarRequiresMarkerAndContainer(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}}
+	require.False(t, HasInjectedSidecar(pod))
+
+	pod.Annotations = map[string]string{injectedAnnotation: "true"}
+	require.False(t, HasInjectedSidecar(pod))
+
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: sidecarName})
+	require.True(t, HasInjectedSidecar(pod))
+
+	delete(pod.Annotations, injectedAnnotation)
+	require.False(t, HasInjectedSidecar(pod))
 }

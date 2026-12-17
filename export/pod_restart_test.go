@@ -210,3 +210,71 @@ func restartFixturePod(namespace, name string, uid types.UID) *corev1.Pod {
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
 	}
 }
+
+func TestPodRestarterAvoidsUnsafeDeletions(t *testing.T) {
+	const namespace = "ecosystem"
+	const podName = "app-a"
+	inventory := discovery.Inventory{Claims: []discovery.Claim{{
+		Workloads: []discovery.ClaimWorkload{{DesiredReplicas: 1, PodNames: []string{podName}}},
+	}}}
+	apiErr := errors.New("Pod API unavailable")
+
+	for _, tc := range []struct {
+		name                    string
+		modifyPod               func(*corev1.Pod)
+		discoveryError          error
+		listErrorAt             int
+		replaceBeforeSecondList bool
+		wantError               string
+		wantListCalls           int
+	}{
+		{name: "discovery failure", discoveryError: apiErr, wantError: "discover export Pods"},
+		{name: "initial list failure", listErrorAt: 1, wantError: "list original export Pods", wantListCalls: 1},
+		{name: "pre-delete list failure", listErrorAt: 2, wantError: "list Pods before replacing", wantListCalls: 2},
+		{name: "already injected and ready", modifyPod: func(pod *corev1.Pod) {
+			pod.Annotations = map[string]string{"k8s.cloudogu.com/exporter-injected": "true"}
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ces-exporter-sidecar"})
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}, wantListCalls: 1},
+		{name: "injected replacement is still starting", modifyPod: func(pod *corev1.Pod) {
+			pod.Annotations = map[string]string{"k8s.cloudogu.com/exporter-injected": "true"}
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "ces-exporter-sidecar"})
+		}, wantError: "with injected sidecar is not Ready", wantListCalls: 1},
+		{name: "controller missing", modifyPod: func(pod *corev1.Pod) {
+			pod.OwnerReferences = nil
+		}, wantError: "cannot identify the controller", wantListCalls: 1},
+		{name: "pod replaced under the same name", replaceBeforeSecondList: true, wantError: "changed since discovery", wantListCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := restartFixturePod(namespace, podName, "original")
+			if tc.modifyPod != nil {
+				tc.modifyPod(pod)
+			}
+			kube := fake.NewSimpleClientset(pod)
+			listCalls := 0
+			kube.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+				listCalls++
+				if listCalls == tc.listErrorAt {
+					return true, nil, apiErr
+				}
+				if listCalls == 2 && tc.replaceBeforeSecondList {
+					replacement := pod.DeepCopy()
+					replacement.UID = "replacement"
+					return true, &corev1.PodList{Items: []corev1.Pod{*replacement}}, nil
+				}
+				return false, nil, nil
+			})
+			discover := fixedPodInventory{inventory: inventory, err: tc.discoveryError}
+			err := NewPodRestarter(namespace, discover, kube.CoreV1().Pods(namespace)).restart(t.Context())
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			require.Equal(t, tc.wantListCalls, listCalls)
+			for _, action := range kube.Actions() {
+				require.Equal(t, "list", action.GetVerb())
+			}
+		})
+	}
+}

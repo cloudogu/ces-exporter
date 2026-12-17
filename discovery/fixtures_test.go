@@ -33,6 +33,7 @@ type discoveryFixture struct {
 	doguListCalls     int
 	doguErr           error
 	componentErr      error
+	allComponents     bool
 	scheme            *runtime.Scheme
 	reads             []fixtureRead
 	readErrors        map[fixtureRead]error
@@ -95,8 +96,12 @@ func (f *discoveryFixture) List(ctx context.Context, list client.ObjectList, opt
 		}
 	case *componentv1.ComponentList:
 		options := (&client.ListOptions{}).ApplyOptions(opts)
-		require.NotNil(f.t, options.LabelSelector)
-		require.Equal(f.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector.String())
+		if f.allComponents {
+			require.Nil(f.t, options.LabelSelector)
+		} else {
+			require.NotNil(f.t, options.LabelSelector)
+			require.Equal(f.t, "k8s.cloudogu.com/stateful-component=true", options.LabelSelector.String())
+		}
 		if f.componentErr != nil {
 			return f.componentErr
 		}

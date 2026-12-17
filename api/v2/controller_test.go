@@ -10,14 +10,18 @@ import (
 	"testing"
 	"time"
 
+	cesdogu "github.com/cloudogu/ces-commons-lib/dogu"
 	"github.com/cloudogu/ces-exporter/discovery"
 	"github.com/cloudogu/ces-exporter/export"
 	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
+	"github.com/cloudogu/cesapp-lib/core"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,6 +40,14 @@ const testTimeout = 100 * time.Millisecond
 type fakeDiscovery struct {
 	inventory discovery.Inventory
 	err       error
+	reader    *discovery.Reader
+}
+
+func (f fakeDiscovery) Resources(ctx context.Context, namespace string, versions discovery.V2VersionRegistry) ([]discovery.Resource, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.reader.Resources(ctx, namespace, versions)
 }
 
 func (f fakeDiscovery) Inventory(_ context.Context, namespace string, _ ...discovery.Category) (discovery.Inventory, error) {
@@ -78,6 +90,7 @@ func (f fakeDiscovery) ResolvePod(context.Context, *corev1.Pod, ...discovery.Cat
 // apiFixture builds the routes of the controller on a plain ServeMux.
 type apiFixture struct {
 	discovery fakeDiscovery
+	versions  discovery.V2VersionRegistry
 	// crs are the Dogu and Component CRs in the cluster.
 	crs []runtime.Object
 	// noService leaves the exporter Service out of the cluster.
@@ -106,6 +119,7 @@ func (f apiFixture) start(t *testing.T) apiServer {
 	scheme := runtime.NewScheme()
 	require.NoError(t, doguv3.AddToScheme(scheme))
 	require.NoError(t, componentv1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
 	objects := slices.Clone(f.crs)
 	if !f.noService {
@@ -131,6 +145,7 @@ func (f apiFixture) start(t *testing.T) apiServer {
 		})
 	}
 	cluster := builder.Build()
+	f.discovery.reader = discovery.New(cluster)
 	server := apiServer{cluster: cluster}
 	gateway := f.gateway
 	if gateway == nil {
@@ -140,7 +155,7 @@ func (f apiFixture) start(t *testing.T) apiServer {
 		return gateway(server.selector(t)[exportendpoint.LabelKey])
 	}
 	selector := export.NewEndpointSwitch(testNamespace, cluster, export.WithBannerReader(readBanner), export.WithBackoff(time.Millisecond, 5*time.Millisecond, testTimeout))
-	controller := NewController(testNamespace, f.discovery, cluster, nil, selector)
+	controller := NewController(testNamespace, f.discovery, f.versions, nil, selector)
 	server.mux = http.NewServeMux()
 	controller.Register(server.mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
 	return server
@@ -176,28 +191,41 @@ func (f apiFixture) serve(t *testing.T, method, target string) *httptest.Respons
 func v3Dogu(name, version string, api doguv3.DoguApiVersion) *doguv3.Dogu {
 	return &doguv3.Dogu{
 		Name: name, Namespace: testNamespace,
-		Spec: doguv3.DoguSpec{Name: "official/" + name, Version: version, DoguApiVersion: api},
+		Spec:   doguv3.DoguSpec{Name: name, DoguNamespace: "official", Version: version, DoguApiVersion: api},
+		Status: doguv3.DoguStatus{InstalledVersion: "1.0.0"},
 	}
 }
 
 func component(name, version string) *componentv1.Component {
 	c := &componentv1.Component{Name: name, Namespace: testNamespace}
-	c.Spec.Version = version
+	c.Spec.Version = "9.0.0"
+	c.Status.InstalledVersion = version
 	return c
+}
+
+type testRegistry []cesdogu.SimpleNameVersion
+
+func (r testRegistry) GetCurrentOfAll(context.Context) ([]cesdogu.SimpleNameVersion, error) {
+	return r, nil
 }
 
 func TestGetResources(t *testing.T) {
 	t.Run("lists V2 dogus, V3 dogus and components with their versions", func(t *testing.T) {
+		version, err := core.ParseVersion("6.0.5-1")
+		require.NoError(t, err)
 		f := apiFixture{
-			discovery: fakeDiscovery{inventory: discovery.Inventory{Owners: []discovery.Owner{
-				{Type: discovery.OwnerDogu, Name: "nexus", Category: discovery.DoguV3},
-				{Type: discovery.OwnerDogu, Name: "redmine", Category: discovery.DoguV2},
-				{Type: discovery.OwnerComponent, Name: "k8s-lop-idp", Category: discovery.Component},
-			}}},
+			versions: testRegistry{cesdogu.NewSimpleNameVersion("redmine", version)},
 			crs: []runtime.Object{
 				v3Dogu("nexus", "3.96.4-2", doguv3.DoguApiVersionV3),
-				v3Dogu("redmine", "6.0.6-1", doguv3.DoguApiVersionV2),
+				v3Dogu("empty", "1.2.3", doguv3.DoguApiVersionV3),
+				v3Dogu("redmine", "6.0.6-1", ""),
 				component("k8s-lop-idp", "1.2.0"),
+				&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "nexus", Namespace: testNamespace, Labels: map[string]string{doguv3.DoguLabelName: "nexus"}}},
+				&appsv1.StatefulSet{
+					ObjectMeta: metav1.ObjectMeta{Name: "nexus-db", Namespace: testNamespace, Labels: map[string]string{doguv3.DoguLabelName: "nexus"}},
+					Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To[int32](0)},
+				},
+				&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "nexus-agent", Namespace: testNamespace, Labels: map[string]string{doguv3.DoguLabelName: "nexus"}}},
 			},
 		}
 
@@ -205,18 +233,26 @@ func TestGetResources(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, `[
-			{"ownerType":"dogu","ownerName":"nexus","category":"doguv3","version":"3.96.4-2"},
-			{"ownerType":"dogu","ownerName":"redmine","category":"doguv2","version":"6.0.6-1"},
-			{"ownerType":"component","ownerName":"k8s-lop-idp","category":"component","version":"1.2.0"}
+			{"ownerType":"component","ownerName":"k8s-lop-idp","category":"component","version":"1.2.0"},
+			{"ownerType":"dogu","ownerName":"redmine","category":"doguv2","version":"6.0.5-1","doguName":"official/redmine"},
+			{"ownerType":"dogu","ownerName":"empty","category":"doguv3","version":"1.2.3","doguName":"empty","workloads":[]},
+			{"ownerType":"dogu","ownerName":"nexus","category":"doguv3","version":"3.96.4-2","doguName":"nexus","workloads":[
+				{"kind":"Deployment","name":"nexus","desiredReplicas":1},
+				{"kind":"StatefulSet","name":"nexus-db","desiredReplicas":0}
+			]}
 		]`, rr.Body.String())
 	})
 
 	t.Run("discovery conflict is reported as conflict", func(t *testing.T) {
-		f := apiFixture{discovery: fakeDiscovery{err: fmt.Errorf("pvc data-db-3: %w", discovery.ErrMissingClaim)}}
+		f := apiFixture{crs: []runtime.Object{
+			v3Dogu("nexus", "3.96.4-2", doguv3.DoguApiVersionV3),
+			&doguv3.Dogu{Name: "another", Namespace: testNamespace, Spec: doguv3.DoguSpec{Name: "nexus", Version: "1.0.0", DoguApiVersion: doguv3.DoguApiVersionV3}},
+		}}
 
 		rr := f.serve(t, http.MethodGet, "/v2/resources")
 
 		assert.Equal(t, http.StatusConflict, rr.Code)
+		assert.Contains(t, rr.Body.String(), "nexus")
 	})
 }
 
@@ -340,6 +376,41 @@ func TestGetOwnerExports(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, `[]`, rr.Body.String())
 	})
+}
+
+type exportModeReaderFunc func(context.Context) (export.ModeStatus, error)
+
+func (f exportModeReaderFunc) Status(ctx context.Context) (export.ModeStatus, error) {
+	return f(ctx)
+}
+
+func TestGetExportMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   export.ModeStatus
+		err      error
+		wantCode int
+		wantJSON string
+	}{
+		{name: "active", status: export.ModeStatus{State: export.ModeActive}, wantCode: http.StatusOK, wantJSON: `{"state":"active"}`},
+		{name: "inactive", status: export.ModeStatus{State: export.ModeInactive, Reason: "Pod is starting"}, wantCode: http.StatusOK, wantJSON: `{"state":"inactive","reason":"Pod is starting"}`},
+		{name: "readiness check fails", err: errors.New("list Pods forbidden"), wantCode: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := exportModeReaderFunc(func(ctx context.Context) (export.ModeStatus, error) {
+				require.Equal(t, t.Context(), ctx)
+				return tc.status, tc.err
+			})
+			mux := http.NewServeMux()
+			NewController(testNamespace, nil, nil, reader, nil).Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v2/export/mode", nil))
+			require.Equal(t, tc.wantCode, recorder.Code)
+			if tc.wantJSON != "" {
+				require.JSONEq(t, tc.wantJSON, recorder.Body.String())
+			}
+		})
+	}
 }
 
 // exporterService is the Service in front of the exporter sidecars, selecting

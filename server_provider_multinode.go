@@ -15,6 +15,7 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
+	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
@@ -31,6 +32,7 @@ import (
 // its Pod replacement operation, and the v2 API for a Multinode exporter.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
+	doguClient      *doguv2.EcoSystemV2Client
 	client          kubernetesClient
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
@@ -62,6 +64,11 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		return nil, fmt.Errorf("failed to create component client: %w", err)
 	}
 
+	doguClient, err := doguv2.NewForConfig(clusterConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create dogu client: %w", err)
+	}
+
 	cl, err := kubernetes.NewForConfig(clusterConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
@@ -80,10 +87,11 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 
 	discover := discovery.New(resources)
 
+	versions := libdogu.NewDoguVersionRegistry(cl.CoreV1().ConfigMaps(config.Namespace))
 	// Both API generations share the readiness check and the endpoint switch.
 	modeCheck := export.NewModeCheck(config.Namespace, discover, resources)
 	endpoints := export.NewEndpointSwitch(config.Namespace, resources)
-	v2Controller := apiv2.NewController(config.Namespace, discover, resources, modeCheck, endpoints)
+	v2Controller := apiv2.NewController(config.Namespace, discover, versions, modeCheck, endpoints)
 	exportProvider := export.NewMultinodeExportModeProvider(config.Namespace, discover, resources, modeCheck, endpoints)
 
 	var webhook *http.Server
@@ -98,6 +106,7 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 
 	return &multinodeControllerProvider{
 		componentClient: componentClient,
+		doguClient:      doguClient,
 		client:          cl,
 		config:          &config,
 		bclient:         bclient,
@@ -124,6 +133,7 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 		m.client.CoreV1().PersistentVolumeClaims(m.config.Namespace),
 		m.config.Namespace,
 		m.componentClient.Components(m.config.Namespace),
+		m.doguClient.Dogus(m.config.Namespace),
 	)
 	systemInfoController := systeminfo.NewController(systemInfoProvider)
 

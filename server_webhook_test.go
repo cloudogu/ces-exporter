@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"log/slog"
@@ -34,6 +35,8 @@ func TestExportWebhookLoadsCertificateOnDemand(t *testing.T) {
 	}
 	srv, err = newExportWebhook(config, fake.NewSimpleClientset(), nil)
 	require.NoError(t, err)
+	require.Equal(t, ":9443", srv.Addr)
+	require.Equal(t, uint16(tls.VersionTLS12), srv.TLSConfig.MinVersion)
 	response := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, exportwebhook.Path, nil))
 	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
@@ -51,6 +54,10 @@ func TestExportWebhookLoadsCertificateOnDemand(t *testing.T) {
 	loaded, err := srv.TLSConfig.GetCertificate(nil)
 	require.NoError(t, err)
 	require.Equal(t, keypair.Certificate, loaded.Certificate)
+
+	require.NoError(t, os.Remove(certPath))
+	_, err = srv.TLSConfig.GetCertificate(nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestMultinodeServerWithExportWebhook(t *testing.T) {

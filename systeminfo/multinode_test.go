@@ -2,20 +2,36 @@ package systeminfo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"testing"
+
 	v1 "github.com/cloudogu/k8s-component-lib/api/v1"
+	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/api/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"testing"
 )
+
+type systemInfoDoguLister struct {
+	dogus []doguv2.Dogu
+	err   error
+}
+
+func (l systemInfoDoguLister) List(context.Context, metav1.ListOptions) (*doguv2.DoguList, error) {
+	return &doguv2.DoguList{Items: l.dogus}, l.err
+}
+
+func newTestMultinodeSystemInfoProvider(configMaps configMaps, pvc pvcClient, namespace string, components componentLister) *MultinodeSystemInfoProvider {
+	return NewMultinodeSystemInfoProvider(configMaps, pvc, namespace, components, systemInfoDoguLister{})
+}
 
 func TestMultinodeSystemInfoProvider(t *testing.T) {
 	t.Run("isMultinode() always returns true", func(t *testing.T) {
-		provider := NewMultinodeSystemInfoProvider(nil, nil, "", nil)
+		provider := newTestMultinodeSystemInfoProvider(nil, nil, "", nil)
 		assert.True(t, provider.isMultinode())
 	})
 
@@ -34,7 +50,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					},
 				},
 			}, nil)
-			provider := NewMultinodeSystemInfoProvider(nil, nil, "", lister)
+			provider := newTestMultinodeSystemInfoProvider(nil, nil, "", lister)
 
 			expectedComponents := []component{
 				{Name: "c1", Version: "v1"},
@@ -49,7 +65,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 		t.Run("fail on component list", func(t *testing.T) {
 			lister := newMockComponentLister(t)
 			lister.EXPECT().List(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-			provider := NewMultinodeSystemInfoProvider(nil, nil, "", lister)
+			provider := newTestMultinodeSystemInfoProvider(nil, nil, "", lister)
 
 			components, err := provider.getComponents(context.Background())
 			assert.Error(t, err)
@@ -69,7 +85,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					},
 				},
 			}, nil)
-			provider := NewMultinodeSystemInfoProvider(nil, nil, "", lister)
+			provider := newTestMultinodeSystemInfoProvider(nil, nil, "", lister)
 
 			expectedComponents := []component{
 				{Name: "c1", Version: "v1"},
@@ -82,7 +98,19 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 	})
 
 	t.Run("getDogus()", func(t *testing.T) {
-		t.Run("can find dogus", func(t *testing.T) {
+		t.Run("reports a failed Dogu CR list before reading the registry", func(t *testing.T) {
+			listErr := errors.New("Dogu list forbidden")
+			configMaps := newMockConfigMaps(t)
+			provider := NewMultinodeSystemInfoProvider(configMaps, nil, "namespace", nil, systemInfoDoguLister{err: listErr})
+
+			dogus, err := provider.getDogus(t.Context())
+
+			require.ErrorIs(t, err, listErr)
+			require.ErrorContains(t, err, "list Dogu resources for system information")
+			require.Nil(t, dogus)
+		})
+
+		t.Run("collects V2 dogus and skips V3 dogus before reading descriptors or volumes", func(t *testing.T) {
 			cm := newMockConfigMaps(t)
 			cm.EXPECT().List(mock.Anything, mock.Anything).Return(&corev1.ConfigMapList{
 				Items: []corev1.ConfigMap{
@@ -93,6 +121,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					}, Immutable: nil, Data: map[string]string{
 						"current": "1.0.0-1",
 					}, BinaryData: nil},
+					{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"dogu.name": "modern"}}, Data: map[string]string{"current": "2.0.0"}},
 				},
 			}, nil)
 			cm.EXPECT().Get(mock.Anything, "dogu-spec-mydogu", mock.Anything).Return(&corev1.ConfigMap{
@@ -108,7 +137,11 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					},
 				},
 			}, nil)
-			provider := NewMultinodeSystemInfoProvider(cm, pvc, "namespace", nil)
+			lister := systemInfoDoguLister{dogus: []doguv2.Dogu{
+				{ObjectMeta: metav1.ObjectMeta{Name: "mydogu"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "modern", Annotations: map[string]string{"k8s.cloudogu.com/v3beta1-doguApiVersion": "v3"}}},
+			}}
+			provider := NewMultinodeSystemInfoProvider(cm, pvc, "namespace", nil, lister)
 			expectedDogus := []dogu{
 				{Name: "official/mydogu", Version: "1.0.0-1", Volume: volume{SizeInBytes: 1073741824}},
 			}
@@ -121,7 +154,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 		t.Run("fail on dogu list", func(t *testing.T) {
 			cm := newMockConfigMaps(t)
 			cm.EXPECT().List(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-			provider := NewMultinodeSystemInfoProvider(cm, nil, "", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, nil, "", nil)
 
 			components, err := provider.getDogus(context.Background())
 			assert.Error(t, err)
@@ -143,7 +176,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 			}, nil)
 			cm.EXPECT().Get(mock.Anything, "dogu-spec-mydogu", mock.Anything).Return(nil, assert.AnError)
 
-			provider := NewMultinodeSystemInfoProvider(cm, nil, "namespace", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, nil, "namespace", nil)
 
 			_, err := provider.getDogus(context.Background())
 			require.Error(t, err)
@@ -171,7 +204,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 			}, nil)
 			pvc := newMockPvcClient(t)
 			pvc.EXPECT().Get(mock.Anything, "mydogu", mock.Anything).Return(nil, fmt.Errorf(""))
-			provider := NewMultinodeSystemInfoProvider(cm, pvc, "", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, pvc, "", nil)
 
 			dogus, err := provider.getDogus(context.Background())
 			assert.NoError(t, err)
@@ -194,7 +227,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					}},
 				},
 			}, nil)
-			provider := NewMultinodeSystemInfoProvider(cm, nil, "", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, nil, "", nil)
 			fqdn, err := provider.getFqdn(context.Background())
 			assert.NoError(t, err)
 			assert.Equal(t, "fqdn", fqdn)
@@ -203,7 +236,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 		t.Run("fail on get global config repo", func(t *testing.T) {
 			cm := newMockConfigMaps(t)
 			cm.EXPECT().List(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
-			provider := NewMultinodeSystemInfoProvider(cm, nil, "", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, nil, "", nil)
 			_, err := provider.getFqdn(context.Background())
 			assert.Error(t, err)
 			assert.Equal(
@@ -222,7 +255,7 @@ func TestMultinodeSystemInfoProvider(t *testing.T) {
 					}},
 				},
 			}, nil)
-			provider := NewMultinodeSystemInfoProvider(cm, nil, "", nil)
+			provider := newTestMultinodeSystemInfoProvider(cm, nil, "", nil)
 			_, err := provider.getFqdn(context.Background())
 			assert.Error(t, err)
 			assert.Equal(

@@ -152,15 +152,15 @@ paths:
 
   /v2/resources:
     get:
-      summary: Lists the migration sources of a Multinode instance
+      summary: Lists the resources used to check Multinode system equality
       description: |
-        Second generation of the exporter API. Lists V2 dogus, V3 dogus and the platform
-        components labeled `k8s.cloudogu.com/stateful-component: "true"`, each with the version from its CR.
+        Lists V2 dogus and platform components with their installed versions and V3 dogus with
+        their configured versions and workload replica counts. Resources can appear without PVCs.
         Only Multinode instances offer the v2 routes, Classic instances answer them with 404.
       tags: [ Export v2 ]
       responses:
         "200":
-          description: The migration sources
+          description: The resource inventory
           content:
             application/json:
               schema:
@@ -172,10 +172,19 @@ paths:
                   ownerName: nexus
                   category: doguv3
                   version: 3.96.4-2
+                  doguName: nexus
+                  workloads:
+                    - kind: Deployment
+                      name: nexus
+                      desiredReplicas: 2
+                    - kind: StatefulSet
+                      name: nexus-db
+                      desiredReplicas: 1
                 - ownerType: dogu
                   ownerName: redmine
                   category: doguv2
                   version: 6.0.6-1
+                  doguName: official/redmine
                 - ownerType: component
                   ownerName: k8s-lop-idp
                   category: component
@@ -515,8 +524,44 @@ components:
           enum: [ doguv2, doguv3, component ]
         version:
           type: string
-          description: spec.version of the CR
+          description: Installed version for V2 dogus and components, or spec.version of the CR for V3 dogus.
+          minLength: 1
+        doguName:
+          type: string
+          description: The Dogu name, qualified with its Dogu namespace for V2 when available.
+        workloads:
+          type: array
+          description: All labeled Deployments and StatefulSets of the V3 dogu, including those without a PVC. A dogu can have an empty list.
+          items:
+            type: object
+            properties:
+              kind:
+                type: string
+                enum: [ Deployment, StatefulSet ]
+              name:
+                type: string
+                minLength: 1
+                description: Controller metadata.name. Kind and name identify a workload within its dogu.
+              desiredReplicas:
+                type: integer
+                format: int32
+                minimum: 0
+                description: Configured spec.replicas, defaulting to 1 if omitted in Kubernetes.
+            required: [ kind, name, desiredReplicas ]
       required: [ ownerType, ownerName, category, version ]
+      allOf:
+        - if:
+            properties:
+              category:
+                const: doguv2
+          then:
+            required: [ doguName ]
+        - if:
+            properties:
+              category:
+                const: doguv3
+          then:
+            required: [ workloads ]
     ClaimExport:
       type: object
       properties:
