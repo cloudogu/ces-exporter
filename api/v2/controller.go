@@ -144,7 +144,8 @@ func (c *Controller) versions(ctx context.Context) (map[ownerKey]string, error) 
 		return nil, fmt.Errorf("list Dogus using v3beta1 in namespace %q: %w", c.namespace, err)
 	}
 
-	for _, dogu := range dogus.Items {
+	for i := range dogus.Items {
+		dogu := &dogus.Items[i]
 		versions[ownerKey{discovery.OwnerDogu, dogu.Name}] = dogu.Spec.Version
 	}
 
@@ -153,7 +154,8 @@ func (c *Controller) versions(ctx context.Context) (map[ownerKey]string, error) 
 		return nil, fmt.Errorf("list Components in namespace %q: %w", c.namespace, err)
 	}
 
-	for _, component := range components.Items {
+	for i := range components.Items {
+		component := &components.Items[i]
 		versions[ownerKey{discovery.OwnerComponent, component.Name}] = component.Spec.Version
 	}
 

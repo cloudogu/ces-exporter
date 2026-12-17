@@ -11,11 +11,32 @@ Die API des `ces-exporter` ist in der folgenden OpenAPI-Spezifikation beschriebe
 ### Zweite API-Generation (`/v2`)
 Die Routen unter `/v2` gibt es nur auf Multinode-Instanzen. Auf Classic antworten sie mit 404. Sie verlangen denselben API-Key wie die übrigen Routen. Sie decken V2-Dogus, V3-Dogus und für die Migration markierte Komponenten ab. Die Daten stammen aus der [PVC-Discovery](./discovery_de.md), die Sidecars aus dem [Admission Webhook](./admission-webhook_de.md).
 
-- **Inventar:** `GET /v2/resources` listet alle Dogus und Komponenten mit Kategorie und Version. `GET /v2/export/{ownerType}/{ownerName}` listet die migrationsrelevanten PVCs eines Eigentümers mit dem Export-Endpunkt und dem Pfad im Sidecar (`/export/<pvcName>`).
-- **Status:** `GET /v2/export/mode` meldet `active` erst, wenn der Exportmodus in der Webhook-ConfigMap aktiv ist und alle Export-Pods mit injiziertem Sidecar `Ready` sind. Sonst meldet sie `inactive` und nennt den ersten Grund.
-- **Endpunkt-ID:** Ein Export-Endpunkt ist der Quell-Pod, der einen oder mehrere PVCs exportiert. Die ID wird bei jeder Anfrage aus dem Workload berechnet: `deployment.<name>` für alle Replikas eines Deployments, `statefulset.<name>.<ordinal>` für eine StatefulSet-Replika. Ist sie länger als 63 Zeichen, wird sie mit einem Hash gekürzt. Der Webhook setzt dieselbe ID als Label `k8s.cloudogu.com/exporter-endpoint` an den injizierten Pod.
-- **Label-Umschaltung:** `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` ersetzt den kompletten Selector des Services `ces-exporter-dogu-exporter` durch `k8s.cloudogu.com/exporter-endpoint: <endpointId>`. Das geschieht per Server-Side Apply (Field-Manager `ces-exporter`, mit `force`). Gleichzeitige Umschaltungen geraten deshalb nicht in einen Versionskonflikt. Die Services der Dogus und Komponenten bleiben unverändert. Mehrere Endpunkte eines Eigentümers werden nacheinander geschaltet. Es gibt keine Sperre gegen parallele Aufrufe, der letzte gewinnt.
-- **Prüfung:** Erst nach erfolgreicher Prüfung liefert die Umschaltung den Exporter-Port. Der Webhook gibt jedem Sidecar seine Endpunkt-ID als `DOGU_NAME` mit, und das Sidecar-Image hängt diesen Wert an den SSH-Banner an. Die Umschaltung liest den Banner über das interne Gateway, bis sein letztes Wort exakt der angefragten ID entspricht: zum ersten Mal nach 100 ms, danach in sich verdoppelnden Abständen bis höchstens 1 s. Direkt nach dem Umschalten kann noch der vorherige Sidecar antworten. Weil der Banner zeigt, wer über den tatsächlichen Pfad antwortet, sind damit Identität und Bereitschaft nachgewiesen. Insgesamt wartet sie höchstens 10 s, so lange wie früher die Sidecar-Wartelogik der ersten API-Generation. Antwortet in dieser Zeit nicht der richtige Sidecar, antwortet die Route mit 503.
+| Route | Zweck | Antwort |
+|---|---|---|
+| `GET /v2/resources` | Inventar aller Dogus und Komponenten | Kategorie und Version je Eintrag |
+| `GET /v2/export/{ownerType}/{ownerName}` | Migrationsrelevante PVCs eines Eigentümers | Export-Endpunkt und Pfad im Sidecar (`/export/<pvcName>`) je PVC |
+| `GET /v2/export/mode` | Bereitschaft des Exportmodus | `active`, wenn der Exportmodus in der Webhook-ConfigMap aktiv ist und alle Export-Pods mit injiziertem Sidecar `Ready` sind. Sonst `inactive` mit dem ersten Grund |
+| `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` | Umschalten auf einen Export-Endpunkt | Exporter-Port nach erfolgreicher Prüfung, sonst 503 |
+
+#### Endpunkt-ID
+Ein Export-Endpunkt ist der Quell-Pod, der einen oder mehrere PVCs exportiert. Die ID wird bei jeder Anfrage aus dem Workload berechnet:
+
+| Workload | Endpunkt-ID |
+|---|---|
+| Deployment, gemeinsam für alle Replikas | `deployment.<name>` |
+| StatefulSet, je Replika | `statefulset.<name>.<ordinal>` |
+
+Ist sie länger als 63 Zeichen, wird sie mit einem Hash gekürzt. Der Webhook setzt dieselbe ID als Label `k8s.cloudogu.com/exporter-endpoint` an den injizierten Pod.
+
+#### Umschaltung
+Die Umschaltung ersetzt den kompletten Selector des Services `ces-exporter-dogu-exporter` durch `k8s.cloudogu.com/exporter-endpoint: <endpointId>`. Die Services der Dogus und Komponenten bleiben unverändert. Mehrere Endpunkte eines Eigentümers werden nacheinander geschaltet.
+
+Das geschieht per Server-Side Apply (Field-Manager `ces-exporter`, mit `force`). Gleichzeitige Umschaltungen geraten deshalb nicht in einen Versionskonflikt. Es gibt keine Sperre gegen parallele Aufrufe, der letzte gewinnt.
+
+#### Prüfung
+Direkt nach dem Umschalten kann noch der vorherige Sidecar antworten. Deshalb liest die Route den SSH-Banner über das interne Gateway, bis sein letztes Wort exakt der angefragten ID entspricht. Der Webhook gibt jedem Sidecar seine Endpunkt-ID als `DOGU_NAME` mit, und das Sidecar-Image hängt diesen Wert an den Banner an. Damit sind Identität und Bereitschaft über den tatsächlichen Pfad nachgewiesen.
+
+Geprüft wird zum ersten Mal nach 100 ms, danach in sich verdoppelnden Abständen bis höchstens 1 s. Insgesamt wartet die Route höchstens 10 s, so lange wie früher die Sidecar-Wartelogik der ersten API-Generation.
 
 ### Erste API-Generation auf Multinode
 Die Routen ohne Präfix behalten ihren Vertrag, nutzen auf Multinode aber dieselbe Bereitstellung über den Admission Webhook wie `/v2`. Der Exportmodus des Dogu-Operators (`status.exportMode`) wird nicht mehr ausgewertet. Quellen, die ihn noch nutzen, brauchen eine ältere Exporter-Version.

@@ -61,7 +61,8 @@ func (c *ModeCheck) Status(ctx context.Context) (ModeStatus, error) {
 		return inactive("failed discover export Pods: %v", err), nil
 	}
 
-	if sErr := scaledToZero(inventory); sErr != nil {
+	workloads := exportWorkloads(inventory)
+	if sErr := scaledToZero(workloads); sErr != nil {
 		return inactive("%v", sErr), nil
 	}
 
@@ -75,7 +76,7 @@ func (c *ModeCheck) Status(ctx context.Context) (ModeStatus, error) {
 		pods[podList.Items[i].Name] = &podList.Items[i]
 	}
 
-	for _, workload := range exportWorkloads(inventory) {
+	for _, workload := range workloads {
 		// Filter finished pods from the workload
 		running := slices.DeleteFunc(workload.podNames, func(name string) bool {
 			return podFinished(pods[name])
@@ -108,7 +109,9 @@ func (c *ModeCheck) Status(ctx context.Context) (ModeStatus, error) {
 type exportWorkload struct {
 	ref             discovery.ResourceRef
 	desiredReplicas int32
-	podNames        []string
+	// pvcName is the first selected claim, named in error messages.
+	pvcName  string
+	podNames []string
 }
 
 // exportWorkloads groups the claims by workload, sorted by kind and name, each
@@ -120,7 +123,7 @@ func exportWorkloads(inventory discovery.Inventory) []exportWorkload {
 		for _, use := range claim.Workloads {
 			workload := byRef[use.Workload]
 			if workload == nil {
-				workload = &exportWorkload{ref: use.Workload, desiredReplicas: use.DesiredReplicas}
+				workload = &exportWorkload{ref: use.Workload, desiredReplicas: use.DesiredReplicas, pvcName: claim.PVCName}
 				byRef[use.Workload] = workload
 			}
 
