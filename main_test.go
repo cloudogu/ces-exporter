@@ -2,124 +2,64 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"k8s.io/client-go/rest"
+	"io"
+	"log/slog"
 	"net"
-	"os"
-	"os/signal"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sync"
-	"syscall"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-func Test_main(t *testing.T) {
-	t.Run("should start server", func(t *testing.T) {
-		if !isPortAvailable(8080) {
-			t.Skip("the exporter HTTP port 8080 is already in use")
-		}
-
-		// override default controller method to retrieve a kube config
-		oldGetConfigDelegate := ctrl.GetConfig
-		defer func() {
-			ctrl.GetConfig = oldGetConfigDelegate
-		}()
-		ctrl.GetConfig = func() (*rest.Config, error) {
-			return &rest.Config{}, nil
-		}
-
-		err := os.Setenv("API_KEY", "myApiKey")
-		err = os.Setenv("NAMESPACE", "ecosystem")
-		require.NoError(t, err)
-
-		// Create a channel to receive signals
-		sigChan := make(chan os.Signal, 1)
-		// Register SIGINT to the signal channel
-		signal.Notify(sigChan, syscall.SIGINT)
-
-		go func() {
-			assert.NotPanics(t, main)
-		}()
-
-		time.Sleep(100 * time.Millisecond)
-
-		// assert correct start of the server
-		var wg sync.WaitGroup
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			assert.True(t, checkPort(8080, false))
-		}()
-
-		wg.Wait()
-
-		sendSignal(syscall.SIGINT)
-
-		// assert graceful shutdown
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			assert.True(t, checkPort(8080, true))
-		}()
-
-		wg.Wait()
+func TestRunExporter(t *testing.T) {
+	oldGetConfig := ctrl.GetConfig
+	oldLogger := slog.Default()
+	t.Cleanup(func() {
+		ctrl.GetConfig = oldGetConfig
+		slog.SetDefault(oldLogger)
 	})
-}
+	ctrl.GetConfig = func() (*rest.Config, error) {
+		return &rest.Config{}, nil
+	}
 
-func checkPort(port int, available bool) bool {
-	ctxWithCancel, cancel := context.WithTimeout(context.TODO(), 3*time.Second)
-	defer cancel()
+	t.Setenv("MODE", "multinode")
+	t.Setenv("API_KEY", "myApiKey")
+	t.Setenv("NAMESPACE", "ecosystem")
+	t.Setenv("BASE_PATH", "/ces-exporter")
+	t.Setenv("EXPORT_CRON", "")
+	t.Setenv("EXPORT_WEBHOOK_CERT_DIR", "")
 
-	resultChan := make(chan bool)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
 	go func() {
-	loop:
-		for {
-			select {
-			case <-ctxWithCancel.Done():
-				break loop
-			default:
-				if result := isPortAvailable(port); result == available {
-					resultChan <- result
-				}
-			}
-
+		done <- runExporter(ctx, func(server *http.Server) error {
+			return server.Serve(listener)
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			require.ErrorIs(t, listener.Close(), net.ErrClosed)
+		case <-time.After(5 * time.Second):
+			t.Error("exporter did not shut down after cancellation")
 		}
-	}()
+	})
 
-	select {
-	case <-ctxWithCancel.Done():
-		return false
-	case <-resultChan:
-		return true
-	}
-}
-
-func isPortAvailable(port int) bool {
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-	if err != nil {
-		// Port is not available
-		return false
-	}
-
-	defer func() {
-		_ = listener.Close()
-	}()
-
-	// Port is available
-	return true
-}
-
-// Function to send signal to the process
-func sendSignal(sig os.Signal) {
-	pid := os.Getpid()
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		// Handle error
-		return
-	}
-	process.Signal(sig)
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get("http://" + listener.Addr().String() + "/ces-exporter/health")
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, "healthy", string(body))
 }

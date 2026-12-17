@@ -19,7 +19,6 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	bup "github.com/cloudogu/k8s-backup-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
-	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 )
@@ -34,10 +33,6 @@ const (
 
 type ecosystemComponentClient interface {
 	componentEcoClient.ComponentV1Alpha1Interface
-}
-
-type ecosystemDogusClient interface {
-	ecoSystemV2.EcoSystemV2Interface
 }
 
 type kubernetesClient interface {
@@ -94,7 +89,7 @@ func newServer(config core.Configuration) (*server, error) {
 
 // run serves the exporter until context cancellation or process termination.
 // It shuts down both listeners and returns unexpected admission listener errors.
-func (s *server) run(ctx context.Context) error {
+func (s *server) run(ctx context.Context, serveHTTP func(*http.Server) error) error {
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -106,7 +101,7 @@ func (s *server) run(ctx context.Context) error {
 	}
 	go func() {
 		slog.Info(fmt.Sprintf("listening on %s", httpServer.Addr))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serveHTTP(httpServer); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("error start serving.", "err", err)
 		}
 	}()

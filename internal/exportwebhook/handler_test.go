@@ -112,6 +112,70 @@ func TestAdmissionExportMode(t *testing.T) {
 		{Name: keyVolumeName, MountPath: "/root/.ssh/authorized_keys", SubPath: "publicKey", ReadOnly: true},
 		{Name: volume.Name, MountPath: "/export/nexus", ReadOnly: true},
 	}, sidecar.VolumeMounts)
+	// The sidecar image adds DOGU_NAME to its SSH banner; the endpoint ID lets
+	// the exporter tell which endpoint answers behind the shared Service.
+	require.Equal(t, []corev1.EnvVar{{Name: "DOGU_NAME", Value: "statefulset.nexus.0"}}, sidecar.Env)
+	require.True(t, HasInjectedSidecar(&mutated))
+	require.False(t, HasInjectedSidecar(&pod))
+	markedOnly := pod.DeepCopy()
+	markedOnly.Annotations[injectedAnnotation] = "true"
+	require.False(t, HasInjectedSidecar(markedOnly))
+
+	t.Run("ignores non-Pod creates", func(t *testing.T) {
+		update := request.DeepCopy()
+		update.Operation = admissionv1.Update
+		response := admit(t, handler, update)
+		require.Empty(t, response.Patch)
+		require.Empty(t, response.Warnings)
+	})
+
+	t.Run("allows requests that cannot be mutated", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			alter func(*corev1.Pod)
+		}{
+			{name: "different Pod namespace", alter: func(p *corev1.Pod) { p.Namespace = "different" }},
+			{name: "sidecar name already in use", alter: func(p *corev1.Pod) { p.Spec.Containers[0].Name = sidecarName }},
+			{name: "key volume name already in use", alter: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: keyVolumeName})
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				changed := pod.DeepCopy()
+				tc.alter(changed)
+				review := request.DeepCopy()
+				var err error
+				review.Object.Raw, err = json.Marshal(changed)
+				require.NoError(t, err)
+				response := admit(t, handler, review)
+				require.Empty(t, response.Patch)
+				require.Len(t, response.Warnings, 1)
+			})
+		}
+		malformed := request.DeepCopy()
+		malformed.Object.Raw = []byte(`true`)
+		response := admit(t, handler, malformed)
+		require.Empty(t, response.Patch)
+		require.Len(t, response.Warnings, 1)
+	})
+
+	t.Run("requires a nonempty importer public key", func(t *testing.T) {
+		key, err := configMaps.Get(t.Context(), keyName, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NoError(t, configMaps.Delete(t.Context(), keyName, metav1.DeleteOptions{}))
+		response := admit(t, handler, &request)
+		require.Empty(t, response.Patch)
+		require.Len(t, response.Warnings, 1)
+		empty := key.DeepCopy()
+		empty.Data["publicKey"] = " \n"
+		_, err = configMaps.Create(t.Context(), empty, metav1.CreateOptions{})
+		require.NoError(t, err)
+		response = admit(t, handler, &request)
+		require.Empty(t, response.Patch)
+		require.Len(t, response.Warnings, 1)
+		_, err = configMaps.Update(t.Context(), key, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	})
 
 	t.Run("preserves existing pod labels", func(t *testing.T) {
 		labeledPod := pod.DeepCopy()
@@ -152,6 +216,23 @@ func TestAdmissionExportMode(t *testing.T) {
 	response = admit(t, handler, &request)
 	require.Empty(t, response.Patch)
 	require.NotEmpty(t, response.Warnings)
+}
+
+func TestAdmissionRejectsInvalidHTTPRequests(t *testing.T) {
+	handler := NewHandler(Config{}, nil, nil)
+	for _, tc := range []struct {
+		method string
+		body   string
+		status int
+	}{
+		{method: http.MethodGet, status: http.StatusMethodNotAllowed},
+		{method: http.MethodPost, body: `{`, status: http.StatusBadRequest},
+		{method: http.MethodPost, body: `{}`, status: http.StatusBadRequest},
+	} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(tc.method, Path, bytes.NewBufferString(tc.body)))
+		require.Equal(t, tc.status, recorder.Code)
+	}
 }
 
 // admit submits a review over the HTTP interface and verifies that the webhook

@@ -33,19 +33,14 @@ func Test_createServer(t *testing.T) {
 		cv1.EXPECT().ConfigMaps(mock.Anything).Return(nil)
 		cv1.EXPECT().PersistentVolumeClaims(mock.Anything).Return(nil)
 		cv1.EXPECT().Secrets("").Return(nil)
-		cv1.EXPECT().Services("").Return(nil)
 
 		componentClient := newMockEcosystemComponentClient(t)
 		componentClient.EXPECT().Components(mock.Anything).Return(nil)
-
-		doguClient := newMockEcosystemDogusClient(t)
-		doguClient.EXPECT().Dogus(mock.Anything).Return(nil)
 
 		provider, err := newMultinodeControllerProvider(conf)
 		require.NoError(t, err)
 
 		provider.componentClient = componentClient
-		provider.doguClient = doguClient
 		provider.client = cl
 		exCtx := server{
 			config:             &conf,
@@ -62,10 +57,15 @@ func Test_createServer(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Equal(t, "healthy", rr.Body.String())
 
-		for _, target := range []string{"/ces-exporter/v2/resources", "/ces-exporter/v2/export/dogu/nexus"} {
+		for _, route := range []struct{ method, target string }{
+			{http.MethodGet, "/ces-exporter/v2/resources"},
+			{http.MethodGet, "/ces-exporter/v2/export/mode"},
+			{http.MethodGet, "/ces-exporter/v2/export/dogu/nexus"},
+			{http.MethodPost, "/ces-exporter/v2/export/dogu/nexus/statefulset.nexus.0"},
+		} {
 			rr = httptest.NewRecorder()
-			router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, target, nil))
-			require.Equal(t, http.StatusUnauthorized, rr.Code, "v2 route %s must require the API key", target)
+			router.ServeHTTP(rr, httptest.NewRequest(route.method, route.target, nil))
+			require.Equal(t, http.StatusUnauthorized, rr.Code, "v2 route %s %s must require the API key", route.method, route.target)
 		}
 	})
 
@@ -92,6 +92,10 @@ func Test_createServer(t *testing.T) {
 
 		rr = httptest.NewRecorder()
 		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/ces-exporter/v2/resources", nil))
+		require.Equal(t, http.StatusNotFound, rr.Code, "classic sources do not offer the v2 API")
+
+		rr = httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/ces-exporter/v2/export/dogu/nexus/statefulset.nexus.0", nil))
 		require.Equal(t, http.StatusNotFound, rr.Code, "classic sources do not offer the v2 API")
 
 		err = os.Unsetenv(fqdnEnv)

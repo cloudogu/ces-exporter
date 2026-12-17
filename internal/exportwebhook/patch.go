@@ -20,6 +20,10 @@ const (
 	injectedAnnotation = "k8s.cloudogu.com/exporter-injected"
 )
 
+// bannerEnvName is the sidecar variable that the image appends to its SSH
+// banner (sshd VersionAddendum). The webhook sets it to the endpoint ID.
+const bannerEnvName = "DOGU_NAME"
+
 // patchOperation is an RFC 6902 operation in an admission mutation.
 type patchOperation struct {
 	Op    string `json:"op"`
@@ -59,7 +63,7 @@ func injectionPatch(pod *corev1.Pod, volumes []discovery.PodVolume, config Confi
 		}
 	}
 
-	container := exporterSidecar(config, volumes)
+	container := exporterSidecar(config, volumes, endpointID)
 	key := corev1.Volume{
 		Name: keyVolumeName,
 		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -88,8 +92,9 @@ func injectionPatch(pod *corev1.Pod, volumes []discovery.PodVolume, config Confi
 }
 
 // exporterSidecar builds the rsync container with read-only mounts for the
-// SSH key and each selected PVC. The caller must supply at least one selection.
-func exporterSidecar(config Config, volumes []discovery.PodVolume) corev1.Container {
+// SSH key and each selected PVC. The image appends bannerEnvName to its SSH banner,
+// so the sidecar announces its endpoint ID there for every owner type.
+func exporterSidecar(config Config, volumes []discovery.PodVolume, endpointID string) corev1.Container {
 	mounts := []corev1.VolumeMount{{
 		Name: keyVolumeName, MountPath: "/root/.ssh/authorized_keys", SubPath: config.PublicKeyDataKey, ReadOnly: true,
 	}}
@@ -104,6 +109,7 @@ func exporterSidecar(config Config, volumes []discovery.PodVolume) corev1.Contai
 	}
 	container := corev1.Container{
 		Name: sidecarName, Image: config.SidecarImage, ImagePullPolicy: corev1.PullIfNotPresent, VolumeMounts: mounts,
+		Env: []corev1.EnvVar{{Name: bannerEnvName, Value: endpointID}},
 		SecurityContext: &corev1.SecurityContext{
 			RunAsUser: ptr.To(int64(0)), RunAsNonRoot: ptr.To(false),
 			Capabilities: &corev1.Capabilities{
@@ -111,9 +117,6 @@ func exporterSidecar(config Config, volumes []discovery.PodVolume) corev1.Contai
 				Add:  []corev1.Capability{"DAC_OVERRIDE", "SYS_CHROOT", "NET_BIND_SERVICE", "SETGID", "SETUID"},
 			},
 		},
-	}
-	if owner := volumes[0].ClaimKey; owner.OwnerType == discovery.OwnerDogu {
-		container.Env = []corev1.EnvVar{{Name: "DOGU_NAME", Value: owner.OwnerName}}
 	}
 	return container
 }

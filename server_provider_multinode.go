@@ -15,7 +15,7 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
-	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
+	doguv2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
@@ -32,7 +32,7 @@ import (
 // its Pod replacement operation, and the v2 API for a Multinode exporter.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
-	doguClient      ecosystemDogusClient
+	doguClient      *doguv2.EcoSystemV2Client
 	client          kubernetesClient
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
@@ -40,6 +40,7 @@ type multinodeControllerProvider struct {
 	exportWebhook   *http.Server
 	podRestarter    *export.PodRestarter
 	v2Controller    *apiv2.Controller
+	exportProvider  *export.MultinodeExportModeProvider
 }
 
 // newMultinodeControllerProvider creates the cluster clients for the existing
@@ -63,7 +64,7 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		return nil, fmt.Errorf("failed to create component client: %w", err)
 	}
 
-	doguClient, err := ecoSystemV2.NewForConfig(clusterConfig)
+	doguClient, err := doguv2.NewForConfig(clusterConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create dogu client: %w", err)
 	}
@@ -87,8 +88,11 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 	discover := discovery.New(resources)
 
 	versions := libdogu.NewDoguVersionRegistry(cl.CoreV1().ConfigMaps(config.Namespace))
-	v2Controller := apiv2.NewController(config.Namespace, discover, versions,
-		export.NewModeCheck(config.Namespace, discover, resources))
+	// Both API generations share the readiness check and the endpoint switch.
+	modeCheck := export.NewModeCheck(config.Namespace, discover, resources)
+	endpoints := export.NewEndpointSwitch(config.Namespace, resources)
+	v2Controller := apiv2.NewController(config.Namespace, discover, versions, modeCheck, endpoints)
+	exportProvider := export.NewMultinodeExportModeProvider(config.Namespace, discover, resources, modeCheck, endpoints)
 
 	var webhook *http.Server
 	var podRestarter *export.PodRestarter
@@ -110,11 +114,12 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		exportWebhook:   webhook,
 		podRestarter:    podRestarter,
 		v2Controller:    v2Controller,
+		exportProvider:  exportProvider,
 	}, nil
 }
 
-// createControllers builds the Multinode API controllers and starts the
-// configured export schedule with a ConfigMap client scoped to the exporter namespace.
+// createControllers builds the Multinode API controllers and starts the export
+// schedule when configured and the webhook is enabled.
 func (m *multinodeControllerProvider) createControllers(_ context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller) {
 	configMaps := m.client.CoreV1().ConfigMaps(m.config.Namespace)
 	secrets := m.client.CoreV1().Secrets(m.config.Namespace)
@@ -122,20 +127,17 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	sensitiveRepo := repository.NewSensitiveDoguConfigRepository(secrets)
 	doguRepo := repository.NewDoguConfigRepository(configMaps)
 	doguVersionReg := libdogu.NewDoguVersionRegistry(configMaps)
-	services := m.client.CoreV1().Services(m.config.Namespace)
-	dogus := m.doguClient.Dogus(m.config.Namespace)
 
 	systemInfoProvider := systeminfo.NewMultinodeSystemInfoProvider(
 		configMaps,
 		m.client.CoreV1().PersistentVolumeClaims(m.config.Namespace),
 		m.config.Namespace,
 		m.componentClient.Components(m.config.Namespace),
-		dogus,
+		m.doguClient.Dogus(m.config.Namespace),
 	)
 	systemInfoController := systeminfo.NewController(systemInfoProvider)
 
-	exportModeProvider := export.NewMultinodeExportModeProvider(m.config.Namespace, configMaps, dogus, services)
-	exportModeController := export.NewController(exportModeProvider)
+	exportModeController := export.NewController(m.exportProvider)
 
 	// start cron job for setting export mode. See env variable "EXPORT_CRON" for timetable
 	go m.startCronJob(configMaps)
@@ -164,10 +166,9 @@ func (m *multinodeControllerProvider) registerV2Routes(mux *http.ServeMux, auth 
 	m.v2Controller.Register(mux, auth)
 }
 
-// startCronJob runs the configured export schedule with the namespaced ConfigMap
-// client and optional Pod restarter. It logs any scheduling error.
+// startCronJob runs the configured export schedule when the webhook is enabled.
 func (m *multinodeControllerProvider) startCronJob(configMaps corev1.ConfigMapInterface) {
-	if m.config.CronExp == "" {
+	if m.exportWebhook == nil || m.config.CronExp == "" {
 		return
 	}
 	cj := export.NewCronJob(m.config.CronExp, configMaps, m.config.Namespace, m.config.VerboseCron, m.podRestarter)
