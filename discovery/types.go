@@ -24,6 +24,11 @@ const (
 	OwnerComponent OwnerType = "component"
 )
 
+// Valid reports whether the owner type is one of the defined types.
+func (t OwnerType) Valid() bool {
+	return t == OwnerDogu || t == OwnerComponent
+}
+
 // Owner identifies an eligible dogu or component in the queried namespace.
 // Name is the CR's metadata.name.
 type Owner struct {

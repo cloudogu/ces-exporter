@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	apiv2 "github.com/cloudogu/ces-exporter/api/v2"
 	"github.com/cloudogu/ces-exporter/configuration"
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/cloudogu/ces-exporter/discovery"
@@ -14,7 +15,6 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
-	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
@@ -28,21 +28,22 @@ import (
 )
 
 // multinodeControllerProvider holds the clients, optional admission server,
-// and its Pod replacement operation for a Multinode exporter.
+// its Pod replacement operation, and the v2 API for a Multinode exporter.
 type multinodeControllerProvider struct {
 	componentClient ecosystemComponentClient
-	doguClient      ecosystemDogusClient
 	client          kubernetesClient
 	config          *core.Configuration
 	bclient         *core.BackupScheduleRuntimeClient
 	rtclient        rclient.Client
 	exportWebhook   *http.Server
 	podRestarter    *export.PodRestarter
+	v2Controller    *apiv2.Controller
+	exportProvider  *export.MultinodeExportModeProvider
 }
 
 // newMultinodeControllerProvider creates the cluster clients for the existing
-// controllers and shares one Discovery between the optional webhook and Pod
-// restarter. Setup errors abort startup.
+// controllers and shares one Discovery between the v2 API, the optional
+// webhook and the Pod restarter. Setup errors abort startup.
 func newMultinodeControllerProvider(config core.Configuration) (*multinodeControllerProvider, error) {
 	clusterConfig, err := ctrl.GetConfig()
 	if err != nil {
@@ -61,28 +62,33 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		return nil, fmt.Errorf("failed to create component client: %w", err)
 	}
 
-	doguClient, err := ecoSystemV2.NewForConfig(clusterConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create dogu client: %w", err)
-	}
-
 	cl, err := kubernetes.NewForConfig(clusterConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
 	}
+
+	scheme := runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, coreapi.AddToScheme)
+	if lErr := schemeBuilder.AddToScheme(scheme); lErr != nil {
+		return nil, fmt.Errorf("register migration Discovery resource types: %w", lErr)
+	}
+
+	resources, err := rclient.New(clusterConfig, rclient.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("create migration Discovery resource client: %w", err)
+	}
+
+	discover := discovery.New(resources)
+
+	// Both API generations share the readiness check and the endpoint switch.
+	modeCheck := export.NewModeCheck(config.Namespace, discover, resources)
+	endpoints := export.NewEndpointSwitch(config.Namespace, resources)
+	v2Controller := apiv2.NewController(config.Namespace, discover, resources, modeCheck, endpoints)
+	exportProvider := export.NewMultinodeExportModeProvider(config.Namespace, discover, resources, modeCheck, endpoints)
+
 	var webhook *http.Server
 	var podRestarter *export.PodRestarter
 	if config.ExportWebhook.CertDir != "" {
-		scheme := runtime.NewScheme()
-		schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, coreapi.AddToScheme)
-		if err := schemeBuilder.AddToScheme(scheme); err != nil {
-			return nil, fmt.Errorf("register migration Discovery resource types: %w", err)
-		}
-		resources, err := rclient.New(clusterConfig, rclient.Options{Scheme: scheme})
-		if err != nil {
-			return nil, fmt.Errorf("create migration Discovery resource client: %w", err)
-		}
-		discover := discovery.New(resources)
 		webhook, err = newExportWebhook(config, cl, discover)
 		if err != nil {
 			return nil, err
@@ -92,13 +98,14 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 
 	return &multinodeControllerProvider{
 		componentClient: componentClient,
-		doguClient:      doguClient,
 		client:          cl,
 		config:          &config,
 		bclient:         bclient,
 		rtclient:        rtclient,
 		exportWebhook:   webhook,
 		podRestarter:    podRestarter,
+		v2Controller:    v2Controller,
+		exportProvider:  exportProvider,
 	}, nil
 }
 
@@ -111,8 +118,6 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	sensitiveRepo := repository.NewSensitiveDoguConfigRepository(secrets)
 	doguRepo := repository.NewDoguConfigRepository(configMaps)
 	doguVersionReg := libdogu.NewDoguVersionRegistry(configMaps)
-	services := m.client.CoreV1().Services(m.config.Namespace)
-	dogus := m.doguClient.Dogus(m.config.Namespace)
 
 	systemInfoProvider := systeminfo.NewMultinodeSystemInfoProvider(
 		configMaps,
@@ -122,8 +127,7 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	)
 	systemInfoController := systeminfo.NewController(systemInfoProvider)
 
-	exportModeProvider := export.NewMultinodeExportModeProvider(m.config.Namespace, configMaps, dogus, services)
-	exportModeController := export.NewController(exportModeProvider)
+	exportModeController := export.NewController(m.exportProvider)
 
 	// start cron job for setting export mode. See env variable "EXPORT_CRON" for timetable
 	go m.startCronJob(configMaps)
@@ -144,6 +148,12 @@ func (m *multinodeControllerProvider) createControllers(_ context.Context) (*sys
 	maintenanceModeController := maintenance.NewController(maintenanceModeProvider)
 
 	return systemInfoController, configController, maintenanceModeController, exportModeController
+}
+
+// registerV2Routes serves the second API generation. Only Multinode sources
+// offer it; Classic sources answer its routes with 404.
+func (m *multinodeControllerProvider) registerV2Routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc) {
+	m.v2Controller.Register(mux, auth)
 }
 
 // startCronJob runs the configured export schedule when the webhook is enabled.

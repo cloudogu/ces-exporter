@@ -12,8 +12,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/util/retry"
 )
+
+// configMaps stores the export mode in the webhook config map.
+type configMaps interface {
+	typedcorev1.ConfigMapInterface
+}
 
 // CronJob schedules activation of the Multinode webhook export mode.
 type CronJob struct {

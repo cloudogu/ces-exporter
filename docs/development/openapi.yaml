@@ -51,6 +51,10 @@ paths:
   /export/dogu/{doguName}:
     get:
       summary: Gets info of the currently prepared dogu for export
+      description: |
+        On Multinode, returns the V2 dogu whose export endpoint the exporter
+        Service selects (provisioning through the admission webhook). If the
+        Service selects no endpoint of a V2 dogu, it answers with 404.
       parameters:
         - in: path
           name: doguName
@@ -67,8 +71,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/DoguExportInfo"
               examples:
-                doguExportInfo:
-                  $ref: '#/components/examples/doguExportInfo'
+                classic:
+                  $ref: '#/components/examples/doguExportInfoClassic'
+                multinode:
+                  $ref: '#/components/examples/doguExportInfoMultinode'
         "404":
           description: Not Found - there is no dogu ready for export
           content:
@@ -77,13 +83,20 @@ paths:
                 $ref: "#/components/schemas/Error"
               example:
                 code: 404
-                message: "Not Found message"
+                message: 'failed to get export dogu: service "ces-exporter-dogu-exporter" selects no V2 dogu, but endpoint "none"'
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"    
     post:
       summary: Prepares the given dogu for export
+      description: |
+        On Multinode, switches the exporter Service to the export endpoint of
+        the V2 dogu and answers once its sidecar announces the endpoint in the SSH
+        banner. The dogu must be a V2 dogu with exactly one export endpoint;
+        an unknown dogu, a V3 dogu, a dogu with several or no endpoints, and a
+        sidecar that does not answer within 10 s answer with 500. Export V3
+        dogus and components through the v2 API.
       tags: [Export Dogu]
       parameters:
         - in: path
@@ -100,16 +113,28 @@ paths:
               schema:
                 $ref: "#/components/schemas/DoguExportInfo"
               examples:
-                doguExportInfo:
-                  $ref: '#/components/examples/doguExportInfo'
+                classic:
+                  $ref: '#/components/examples/doguExportInfoClassic'
+                multinode:
+                  $ref: '#/components/examples/doguExportInfoMultinode'
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
-          $ref: "#/components/responses/InternalError"
+          description: The dogu cannot be exported through this route, or its sidecar did not answer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 500
+                message: 'failed to set export dogu: dogu "nexus" is a V3 dogu, export it through the v2 API'
 
   /export/mode:
     get:
       summary: Gets whether the export-mode is active in this ecosystem instance
+      description: |
+        On Multinode, isActive is true exactly when GET /v2/export/mode reports
+        "active" (provisioning through the admission webhook).
       tags: [ Export-Mode ]
       responses:
         "200":
@@ -124,6 +149,246 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /v2/resources:
+    get:
+      summary: Lists the migration sources of a Multinode instance
+      description: |
+        Second generation of the exporter API. Lists V2 dogus, V3 dogus and the platform
+        components labeled `k8s.cloudogu.com/stateful-component: "true"`, each with the version from its CR.
+        Only Multinode instances offer the v2 routes, Classic instances answer them with 404.
+      tags: [ Export v2 ]
+      responses:
+        "200":
+          description: The migration sources
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Resource"
+              example:
+                - ownerType: dogu
+                  ownerName: nexus
+                  category: doguv3
+                  version: 3.96.4-2
+                - ownerType: dogu
+                  ownerName: redmine
+                  category: doguv2
+                  version: 6.0.6-1
+                - ownerType: component
+                  ownerName: k8s-lop-idp
+                  category: component
+                  version: 1.2.0
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - Classic instances do not offer the v2 API
+        "409":
+          $ref: "#/components/responses/InventoryConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v2/export/mode:
+    get:
+      summary: Reports whether the export mode is ready
+      description: |
+        Reports `active` only when the export mode is enabled with `exportMode: "true"` in the ConfigMap
+        `ces-exporter-webhook-config`, discovery finds all migration PVCs without error, no workload that uses a
+        migration PVC is scaled to zero, every such workload runs its desired Pods, and each of these Pods is Ready
+        with an injected exporter sidecar. Otherwise it reports `inactive` and names the first reason. The ConfigMap
+        alone does not make the mode active.
+      tags: [ Export v2 ]
+      responses:
+        "200":
+          description: The readiness of the export mode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportModeStatus"
+              examples:
+                active:
+                  value:
+                    state: active
+                inactive:
+                  value:
+                    state: inactive
+                    reason: export Pod "nexus-1" is not Ready
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - Classic instances do not offer the v2 API
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v2/export/{ownerType}/{ownerName}:
+    get:
+      summary: Lists the migration PVCs of a dogu or component with their export endpoints
+      description: |
+        Returns one entry per migration PVC of the owner. Each entry names the endpoint that exports the PVC
+        and the directory that holds its data in the exporter sidecar. Several PVCs of the same source Pod share
+        one endpoint. The endpoint ID is derived from the source workload on every request and stays stable
+        across Pod replacements: `deployment.<name>` for all replicas of a Deployment, `statefulset.<name>.<ordinal>`
+        for one StatefulSet replica. The list is available whether the export mode is active or not. Only the requested
+        owner is checked: a problem that concerns only other owners does not fail the request.
+      tags: [ Export v2 ]
+      parameters:
+        - in: path
+          name: ownerType
+          schema:
+            type: string
+            enum: [ dogu, component ]
+          required: true
+        - in: path
+          name: ownerName
+          schema:
+            type: string
+          required: true
+          description: metadata.name of the Dogu or Component CR
+      responses:
+        "200":
+          description: The migration PVCs of the owner; an empty list if it has none
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ClaimExport"
+              example:
+                - ownerType: dogu
+                  ownerName: nexus
+                  pvcName: data-nexus-0
+                  workload:
+                    kind: StatefulSet
+                    name: nexus
+                  ordinal: 0
+                  endpointId: statefulset.nexus.0
+                  sourcePath: /export/data-nexus-0
+                - ownerType: dogu
+                  ownerName: nexus
+                  pvcName: data-nexus-postgresql-0
+                  workload:
+                    kind: StatefulSet
+                    name: nexus-postgresql
+                  ordinal: 0
+                  endpointId: statefulset.nexus-postgresql.0
+                  sourcePath: /export/data-nexus-postgresql-0
+        "400":
+          description: Bad Request - ownerType is neither dogu nor component
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 400
+                message: 'ownerType must be "dogu" or "component", got "helmchart"'
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Not Found - the owner is not a migration source, or the instance is Classic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 404
+                message: 'dogu "nexus" is not a migration source'
+        "409":
+          $ref: "#/components/responses/InventoryConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v2/export/{ownerType}/{ownerName}/{endpointId}:
+    post:
+      summary: Switches the exporter Service to the source Pod of an export endpoint
+      description: |
+        Points the shared exporter Service `ces-exporter-dogu-exporter` at the source Pod of one endpoint of the owner:
+        its whole selector is replaced with `k8s.cloudogu.com/exporter-endpoint: <endpointId>`, the label that the
+        admission webhook sets on injected Pods. Dogu and component Services stay untouched.
+
+        The connection is returned only after the sidecar of this endpoint answers through the in-cluster gateway:
+        the admission webhook passes each sidecar its endpoint ID, which the sidecar appends to its SSH banner, and the
+        last word of the banner must be exactly the requested `endpointId`. Right after the switch the previous sidecar
+        may still answer, so the banner is checked again with growing intervals: first after 100 ms, then doubling up
+        to 1 s, for at most 10 s in total (as long as the sidecar wait of `POST /export/dogu/{doguName}`).
+
+        Several endpoints of the same owner are exported one after another by calling this route for each of them.
+        Concurrent calls are not locked against each other: the last call wins, and an earlier caller may find the
+        Service switched away.
+      tags: [ Export v2 ]
+      parameters:
+        - in: path
+          name: ownerType
+          schema:
+            type: string
+            enum: [ dogu, component ]
+          required: true
+        - in: path
+          name: ownerName
+          schema:
+            type: string
+          required: true
+          description: metadata.name of the Dogu or Component CR
+        - in: path
+          name: endpointId
+          schema:
+            type: string
+          required: true
+          description: An `endpointId` from `GET /v2/export/{ownerType}/{ownerName}`
+      responses:
+        "200":
+          description: The Service now routes to the endpoint; connect to the exporter port to copy its PVCs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EndpointSelection"
+              example:
+                ownerType: dogu
+                ownerName: nexus
+                endpointId: statefulset.nexus.0
+                exporterPort: 7022
+                pvcs:
+                  - pvcName: data-nexus-0
+                    sourcePath: /export/data-nexus-0
+                  - pvcName: nexus-blobs
+                    sourcePath: /export/nexus-blobs
+        "400":
+          description: Bad Request - ownerType is neither dogu nor component
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 400
+                message: 'ownerType must be "dogu" or "component", got "helmchart"'
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: |
+            Not Found - the owner is not a migration source, the endpoint does not export a PVC of this owner (even
+            if it belongs to another owner), or the instance is Classic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 404
+                message: '"statefulset.nexus.7" is no export endpoint of dogu "nexus"'
+        "409":
+          $ref: "#/components/responses/InventoryConflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          description: |
+            Service Unavailable - within 10 s no sidecar answered, or a sidecar announced another endpoint ID
+            or none in its SSH banner
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: 503
+                message: 'export endpoint is not ready: endpoint "statefulset.nexus-postgresql.0" within 10s: sidecar answered as "statefulset.nexus.0"'
 
   /maintenance/mode:
     get:
@@ -204,6 +469,17 @@ components:
           example:
             code: 500
             message: "Error message for internale error"
+    InventoryConflict:
+      description: |
+        Conflict - a migration PVC cannot be assigned: an expected PVC is missing, ownership
+        is contradictory, a PVC uses volume mode Block, or no workload exports a PVC
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: 409
+            message: 'no workload exports PVC "redmine" of dogu "redmine"'
     Unauthorized:
       description: Unauthorized
       content:
@@ -215,6 +491,87 @@ components:
             message: "Unauthoorized access message"
 
   schemas:
+    ExportModeStatus:
+      type: object
+      properties:
+        state:
+          type: string
+          enum: [ active, inactive ]
+        reason:
+          type: string
+          description: The first reason why the export mode is not ready; only set when `state` is `inactive`
+      required: [ state ]
+    Resource:
+      type: object
+      properties:
+        ownerType:
+          type: string
+          enum: [ dogu, component ]
+        ownerName:
+          type: string
+          description: metadata.name of the Dogu or Component CR
+        category:
+          type: string
+          enum: [ doguv2, doguv3, component ]
+        version:
+          type: string
+          description: spec.version of the CR
+      required: [ ownerType, ownerName, category, version ]
+    ClaimExport:
+      type: object
+      properties:
+        ownerType:
+          type: string
+          enum: [ dogu, component ]
+        ownerName:
+          type: string
+        pvcName:
+          type: string
+        workload:
+          type: object
+          properties:
+            kind:
+              type: string
+              enum: [ Deployment, StatefulSet ]
+            name:
+              type: string
+          required: [ kind, name ]
+        ordinal:
+          type: integer
+          description: The StatefulSet replica that exports the PVC; absent for Deployments
+        endpointId:
+          type: string
+          description: Identity of the export endpoint; also the value of the Pod label k8s.cloudogu.com/exporter-endpoint
+        sourcePath:
+          type: string
+          description: Directory in the exporter sidecar that holds the PVC's data
+      required: [ ownerType, ownerName, pvcName, workload, endpointId, sourcePath ]
+    EndpointSelection:
+      type: object
+      properties:
+        ownerType:
+          type: string
+          enum: [ dogu, component ]
+        ownerName:
+          type: string
+        endpointId:
+          type: string
+        exporterPort:
+          type: integer
+          description: Port of the exporter Service; the importer connects to it through the exposed SSH port
+        pvcs:
+          type: array
+          description: The PVCs of the owner that this endpoint exports
+          items:
+            type: object
+            properties:
+              pvcName:
+                type: string
+              sourcePath:
+                type: string
+                description: Directory in the exporter sidecar that holds the PVC's data
+            required: [ pvcName, sourcePath ]
+      required: [ ownerType, ownerName, endpointId, exporterPort, pvcs ]
     Error:
       type: object
       properties:
@@ -403,8 +760,15 @@ components:
         backupSchedules:
           - name: "daily-backup"
             schedule: "0 0 * * *"
-    doguExportInfo:
+    doguExportInfoClassic:
+      summary: Classic CES
       value:
         dogu: "cas"
-        volumePath: "/data/cas"
+        volumePath: "/data/cas/volumes"
+        exporterPort: 7022
+    doguExportInfoMultinode:
+      summary: Multinode CES
+      value:
+        dogu: "cas"
+        volumePath: "/export/cas"
         exporterPort: 7022

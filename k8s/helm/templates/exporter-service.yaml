@@ -10,5 +10,7 @@ spec:
     - name: "7022"
       port: 7022
       targetPort: 22
+  # Selects no Pod until the exporter switches it to an export endpoint;
+  # endpoint IDs always contain a dot.
   selector:
-    dogu.name: "not_defined"
+    k8s.cloudogu.com/exporter-endpoint: "none"

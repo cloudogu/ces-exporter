@@ -8,6 +8,44 @@ The basic migration process from one multinode CES instance to another multinode
 ## API of the CES exporter
 The API of the `ces-exporter` is described in the following OpenAPI specification: [openapi.yaml](./openapi.yaml)
 
+### Second API generation (`/v2`)
+The routes under `/v2` exist only on Multinode instances. Classic answers them with 404. They require the same API key as the other routes. They cover V2 dogus, V3 dogus and components marked for migration. The data comes from the [PVC discovery](./discovery_en.md), the sidecars from the admission webhook.
+
+| Route | Purpose | Response |
+|---|---|---|
+| `GET /v2/resources` | Inventory of all dogus and components | Category and version of each entry |
+| `GET /v2/export/{ownerType}/{ownerName}` | Migration PVCs of one owner | Export endpoint and path in the sidecar (`/export/<pvcName>`) of each PVC |
+| `GET /v2/export/mode` | Readiness of the export mode | `active` when the export mode is enabled in the webhook ConfigMap and every export Pod is `Ready` with an injected sidecar. Otherwise `inactive` with the first reason |
+| `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` | Switch to an export endpoint | Exporter port after a successful check, otherwise 503 |
+
+#### Endpoint ID
+An export endpoint is the source Pod that exports one or more PVCs. Its ID is derived from the workload on every request:
+
+| Workload | Endpoint ID |
+|---|---|
+| Deployment, shared by all replicas | `deployment.<name>` |
+| StatefulSet, one per replica | `statefulset.<name>.<ordinal>` |
+
+An ID longer than 63 characters is shortened with a hash. The webhook sets the same ID as the label `k8s.cloudogu.com/exporter-endpoint` on the injected Pod.
+
+#### Switch
+The switch replaces the whole selector of the Service `ces-exporter-dogu-exporter` with `k8s.cloudogu.com/exporter-endpoint: <endpointId>`. Dogu and component Services stay unchanged. Several endpoints of one owner are switched one after another.
+
+This uses server-side apply (field manager `ces-exporter`, forced), so concurrent switches do not run into version conflicts. Concurrent calls are not locked: the last one wins.
+
+#### Check
+Right after the switch, the previous sidecar may still answer. The route therefore reads the SSH banner through the in-cluster gateway until its last word is exactly the requested ID. The webhook passes each sidecar its endpoint ID as `DOGU_NAME`, and the sidecar image appends this value to the banner. This proves identity and readiness over the actual path.
+
+The first check runs after 100 ms, the next ones at doubling intervals of at most 1 s. In total the route waits at most 10 s, as long as the former sidecar wait of the first API generation.
+
+### First API generation on Multinode
+The routes without prefix keep their contract, but on Multinode they use the same provisioning through the admission webhook as `/v2`. The export mode of the dogu operator (`status.exportMode`) is no longer evaluated. Sources that still use it need an older exporter version.
+
+- `GET /export/mode` returns `isActive: true` exactly when `GET /v2/export/mode` reports `active`.
+- `POST /export/dogu/{doguName}` resolves the export endpoint of the V2 dogu from the inventory and switches like `/v2`. It must be exactly one endpoint. An unknown dogu, a V3 dogu, or a dogu with no or several endpoints results in 500. V3 dogus and components are exported through `/v2`.
+- `GET /export/dogu` returns the V2 dogu whose endpoint the Service currently selects. If it selects none, the route answers with 404.
+- The Service `ces-exporter-dogu-exporter` initially selects no Pod (`k8s.cloudogu.com/exporter-endpoint: none`).
+
 ## Development in the DEV CES cluster
 To test the `ces-exporter` component in a CES cluster, the following make targets can be used:
 

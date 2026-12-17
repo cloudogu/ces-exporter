@@ -19,7 +19,6 @@ import (
 	"github.com/cloudogu/ces-exporter/systeminfo"
 	bup "github.com/cloudogu/k8s-backup-lib/api/v1"
 	componentEcoClient "github.com/cloudogu/k8s-component-lib/client"
-	ecoSystemV2 "github.com/cloudogu/k8s-dogu-lib/v2/client"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 )
@@ -36,16 +35,18 @@ type ecosystemComponentClient interface {
 	componentEcoClient.ComponentV1Alpha1Interface
 }
 
-type ecosystemDogusClient interface {
-	ecoSystemV2.EcoSystemV2Interface
-}
-
 type kubernetesClient interface {
 	kubernetes.Interface
 }
 
 type controllerProvider interface {
 	createControllers(ctx context.Context) (*systeminfo.Controller, *configuration.Controller, *maintenance.Controller, *export.Controller)
+}
+
+// v2RouteProvider is implemented by providers that serve the second
+// generation of the exporter API.
+type v2RouteProvider interface {
+	registerV2Routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc)
 }
 
 // server runs the exporter HTTP API and optional HTTPS admission endpoint.
@@ -151,6 +152,10 @@ func (s *server) createEndpoints(ctx context.Context) http.Handler {
 
 	rootHandler.HandleFunc("GET /maintenance/mode", authMiddleware(maintenanceModeController.GetMaintenanceMode))
 	rootHandler.HandleFunc("POST /maintenance/mode", authMiddleware(maintenanceModeController.SetMaintenanceMode))
+
+	if v2, ok := s.controllerProvider.(v2RouteProvider); ok {
+		v2.registerV2Routes(rootHandler, authMiddleware)
+	}
 
 	router := http.NewServeMux()
 	router.Handle(fmt.Sprintf("%s/", s.config.BasePath), http.StripPrefix(s.config.BasePath, rootHandler))
