@@ -31,7 +31,7 @@ type endpointSelector interface {
 	Select(ctx context.Context, endpointID string) (int, error)
 }
 
-// Controller serves the inventory of the migration sources in one namespace
+// Controller serves inventory and configuration for migration sources in one namespace
 // and switches the exporter Service between their export endpoints.
 type Controller struct {
 	namespace        string
@@ -39,16 +39,32 @@ type Controller struct {
 	versions         discovery.V2VersionRegistry
 	exportModeReader exportModeReader
 	endpointSelector endpointSelector
+	configuration    ownerConfigurationReader
 }
 
 // NewController creates the v2 API for the given namespace.
-func NewController(namespace string, discover resourceDiscovery, versions discovery.V2VersionRegistry, mode exportModeReader, selector endpointSelector) *Controller {
-	return &Controller{namespace: namespace, discovery: discover, versions: versions, exportModeReader: mode, endpointSelector: selector}
+func NewController(
+	namespace string,
+	discover resourceDiscovery,
+	versions discovery.V2VersionRegistry,
+	mode exportModeReader,
+	selector endpointSelector,
+	configuration ownerConfigurationReader,
+) *Controller {
+	return &Controller{
+		namespace:        namespace,
+		discovery:        discover,
+		versions:         versions,
+		exportModeReader: mode,
+		endpointSelector: selector,
+		configuration:    configuration,
+	}
 }
 
 // Register adds the v2 routes to mux, each wrapped by auth.
 func (c *Controller) Register(mux *http.ServeMux, auth func(http.HandlerFunc) http.HandlerFunc) {
 	mux.HandleFunc("GET /v2/resources", auth(c.GetResources))
+	mux.HandleFunc("GET /v2/configuration/{ownerType}/{ownerName}", auth(c.GetOwnerConfiguration))
 	mux.HandleFunc("GET /v2/export/mode", auth(c.GetExportMode))
 	mux.HandleFunc("GET /v2/export/{ownerType}/{ownerName}", auth(c.GetOwnerExports))
 	mux.HandleFunc("POST /v2/export/{ownerType}/{ownerName}/{endpointId}", auth(c.SelectExportEndpoint))

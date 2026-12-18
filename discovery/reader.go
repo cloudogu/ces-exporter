@@ -15,10 +15,10 @@ import (
 const (
 	// doguNameLabel identifies the Dogu on a PVC.
 	doguNameLabel = doguv3api.DoguLabelName
-	// backupScopeLabel marks persistent component data for backup and migration.
-	backupScopeLabel = "k8s.cloudogu.com/backup-scope"
-	// statefulComponentLabel marks a Component CR as eligible for migration.
-	statefulComponentLabel = "k8s.cloudogu.com/stateful-component"
+	// BackupScopeLabel marks persistent component data for backup and migration.
+	BackupScopeLabel = "k8s.cloudogu.com/backup-scope"
+	// StatefulComponentLabel marks a Component CR as eligible for migration.
+	StatefulComponentLabel = "k8s.cloudogu.com/stateful-component"
 )
 
 // New constructs a Discovery using the supplied resource reader.

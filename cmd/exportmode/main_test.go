@@ -2,127 +2,121 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-func TestExportModeCommands(t *testing.T) {
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(`#!/bin/sh
+func TestRunValidatesCommandLine(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantError string
+	}{
+		{name: "help", args: []string{"--help"}},
+		{name: "unknown flag", args: []string{"--invalid"}, wantError: "flag provided but not defined"},
+		{name: "missing command", wantError: "expected one command"},
+		{name: "extra command", args: []string{"true", "none"}, wantError: "expected one command"},
+		{name: "unknown command", args: []string{"status"}, wantError: "unknown command \"status\""},
+		{name: "restart with missing kubeconfig", args: []string{"--kubeconfig", filepath.Join(t.TempDir(), "missing"), "restart"}, wantError: "load Kubernetes client configuration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			err := run(t.Context(), tc.args, io.Discard, &stderr)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Contains(t, stderr.String(), "Usage: exportmode")
+		})
+	}
+}
+
+func TestRunUpdatesExportModeWithKubectl(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	kubectl := filepath.Join(dir, "kubectl")
+	require.NoError(t, os.WriteFile(kubectl, []byte(`#!/bin/sh
 printf '%s\n' "$@"
-if [ "$EXPORTMODE_TEST_FAIL" = 1 ]; then
-    printf 'kubectl failed\n' >&2
-    exit 7
+if [ "$1" = "--kubeconfig" ]; then
+    shift 6
 fi
-cat
+if [ "$1" = "apply" ]; then
+    while IFS= read -r line; do printf '%s\n' "$line"; done
+fi
 `), 0700))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("EXPORTMODE_TEST_FAIL", "0")
 
-	t.Run("apply true or false with Kubernetes options", func(t *testing.T) {
-		for _, mode := range []string{"true", "false"} {
+	for _, command := range []string{"true", "false"} {
+		t.Run(command, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			require.NoError(t, run(t.Context(), []string{"--kubeconfig", "config", "--context", "test", "--namespace", "ecosystem", mode}, &stdout, &stderr))
-			args, manifest, found := strings.Cut(stdout.String(), "apiVersion:")
-			require.True(t, found)
-			require.Equal(t, "--kubeconfig\nconfig\n--context\ntest\n--namespace\necosystem\napply\n-f\n-\n", args)
-			require.Contains(t, manifest, "name: ces-exporter-webhook-config\n")
-			require.Contains(t, manifest, `exportMode: "`+mode+`"`)
+			err := run(t.Context(), []string{"--kubeconfig", "config file", "--context", "source", "--namespace", "ecosystem", command}, &stdout, &stderr)
+			require.NoError(t, err)
 			require.Empty(t, stderr.String())
-		}
-	})
+			require.Equal(t, "--kubeconfig\nconfig file\n--context\nsource\n--namespace\necosystem\napply\n-f\n-\n"+
+				"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ces-exporter-webhook-config\ndata:\n  exportMode: \""+command+"\"\n", stdout.String())
+		})
+	}
 
-	t.Run("delete mode ConfigMap", func(t *testing.T) {
+	t.Run("delete ConfigMap", func(t *testing.T) {
 		var stdout bytes.Buffer
 		require.NoError(t, run(t.Context(), []string{"none"}, &stdout, io.Discard))
 		require.Equal(t, "delete\nconfigmap\nces-exporter-webhook-config\n--ignore-not-found=true\n", stdout.String())
 	})
 
-	t.Run("report kubectl failure", func(t *testing.T) {
-		t.Setenv("EXPORTMODE_TEST_FAIL", "1")
+	t.Run("propagate kubectl failure", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(kubectl, []byte("#!/bin/sh\necho 'access denied' >&2\nexit 7\n"), 0700))
 		var stderr bytes.Buffer
 		require.ErrorContains(t, run(t.Context(), []string{"true"}, io.Discard, &stderr), "update export mode using kubectl: exit status 7")
-		require.Equal(t, "kubectl failed\n", stderr.String())
+		require.Equal(t, "access denied\n", stderr.String())
 	})
 }
 
-func TestExportModeArguments(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{name: "missing command", want: "expected one command"},
-		{name: "extra command", args: []string{"true", "false"}, want: "expected one command"},
-		{name: "unknown command", args: []string{"unknown"}, want: `unknown command "unknown"`},
-		{name: "unknown flag", args: []string{"--unknown"}, want: "flag provided but not defined"},
-		{name: "missing kubeconfig", args: []string{"--kubeconfig", filepath.Join(t.TempDir(), "missing"), "restart"}, want: "load Kubernetes client configuration"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			require.ErrorContains(t, run(t.Context(), tt.args, io.Discard, io.Discard), tt.want)
-		})
-	}
-	var stderr bytes.Buffer
-	require.NoError(t, run(t.Context(), []string{"--help"}, io.Discard, &stderr))
-	require.Contains(t, stderr.String(), "Usage: exportmode")
-}
-
-func TestRestartUsesKubeconfig(t *testing.T) {
-	var requests atomic.Int32
-	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestRunRestartUsesNamespaceFromKubeconfig(t *testing.T) {
+	const pods = "/api/v1/namespaces/source/pods"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api":
-			_ = json.NewEncoder(w).Encode(metav1.APIVersions{Versions: []string{"v1"}})
-		case "/apis":
-			_ = json.NewEncoder(w).Encode(metav1.APIGroupList{})
-		case "/api/v1":
-			_ = json.NewEncoder(w).Encode(metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
-				{Name: "pods", SingularName: "pod", Kind: "Pod", Namespaced: true},
-			}})
-		case "/api/v1/namespaces/migration/pods":
-			requests.Add(1)
-			http.Error(w, "Pods unavailable", http.StatusForbidden)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(apiServer.Close)
-	config := clientcmdapi.Config{
-		Clusters: map[string]*clientcmdapi.Cluster{"test": {Server: apiServer.URL}},
-		Contexts: map[string]*clientcmdapi.Context{"test": {Cluster: "test", Namespace: "migration"}},
-	}
-	file := filepath.Join(t.TempDir(), "config")
-	require.NoError(t, clientcmd.WriteToFile(config, file))
-	err := run(t.Context(), []string{"--kubeconfig", file, "--context", "test", "restart"}, io.Discard, io.Discard)
-	require.ErrorContains(t, err, `list original Pods in namespace "migration"`)
-	require.EqualValues(t, 1, requests.Load())
-}
-
-func TestExportModeMainHelp(t *testing.T) {
-	args, stderr := os.Args, os.Stderr
-	output, err := os.CreateTemp(t.TempDir(), "help")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		os.Args, os.Stderr = args, stderr
-		_ = output.Close()
+		_, _ = io.WriteString(w, `{"kind":"APIVersions","apiVersion":"v1","versions":["v1"]}`)
 	})
-	os.Args = []string{"exportmode", "--help"}
-	os.Stderr = output
-	main()
-	help, err := os.ReadFile(output.Name())
-	require.NoError(t, err)
-	require.Contains(t, string(help), "Usage: exportmode")
+	mux.HandleFunc("GET /apis", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[]}`)
+	})
+	mux.HandleFunc("GET /api/v1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"pods","namespaced":true,"kind":"Pod","verbs":["list"]}]}`)
+	})
+	mux.HandleFunc("GET "+pods, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"test Pod list denial","code":403}`)
+	})
+	api := httptest.NewServer(mux)
+	t.Cleanup(api.Close)
+	config := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(config, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: test
+  cluster:
+    server: `+api.URL+`
+contexts:
+- name: export
+  context:
+    cluster: test
+    namespace: source
+    user: test
+users:
+- name: test
+  user: {}
+`), 0600))
+
+	err := run(t.Context(), []string{"--kubeconfig", config, "--context", "export", "restart"}, io.Discard, io.Discard)
+	require.ErrorContains(t, err, `list original Pods in namespace "source": test Pod list denial`)
 }

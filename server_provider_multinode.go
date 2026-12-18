@@ -19,11 +19,13 @@ import (
 	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	libdogu "github.com/cloudogu/k8s-registry-lib/dogu"
 	"github.com/cloudogu/k8s-registry-lib/repository"
+	serviceaccountv2 "github.com/cloudogu/k8s-serviceaccount-lib/v2/api/v2"
 	appsv1 "k8s.io/api/apps/v1"
 	coreapi "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	corev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	rclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -74,48 +76,55 @@ func newMultinodeControllerProvider(config core.Configuration) (*multinodeContro
 		return nil, fmt.Errorf("failed to create k8s client: %w", err)
 	}
 
-	scheme := runtime.NewScheme()
-	schemeBuilder := runtime.NewSchemeBuilder(doguv3.AddToScheme, componentv1.AddToScheme, appsv1.AddToScheme, coreapi.AddToScheme)
-	if lErr := schemeBuilder.AddToScheme(scheme); lErr != nil {
-		return nil, fmt.Errorf("register migration Discovery resource types: %w", lErr)
-	}
-
-	resources, err := rclient.New(clusterConfig, rclient.Options{Scheme: scheme})
-	if err != nil {
-		return nil, fmt.Errorf("create migration Discovery resource client: %w", err)
-	}
-
-	discover := discovery.New(resources)
-
-	versions := libdogu.NewDoguVersionRegistry(cl.CoreV1().ConfigMaps(config.Namespace))
-	// Both API generations share the readiness check and the endpoint switch.
-	modeCheck := export.NewModeCheck(config.Namespace, discover, resources)
-	endpoints := export.NewEndpointSwitch(config.Namespace, resources)
-	v2Controller := apiv2.NewController(config.Namespace, discover, versions, modeCheck, endpoints)
-	exportProvider := export.NewMultinodeExportModeProvider(config.Namespace, discover, resources, modeCheck, endpoints)
-
-	var webhook *http.Server
-	var podRestarter *export.PodRestarter
-	if config.ExportWebhook.CertDir != "" {
-		webhook, err = newExportWebhook(config, cl, discover)
-		if err != nil {
-			return nil, err
-		}
-		podRestarter = export.NewPodRestarter(config.Namespace, discover, cl.CoreV1().Pods(config.Namespace))
-	}
-
-	return &multinodeControllerProvider{
+	provider := &multinodeControllerProvider{
 		componentClient: componentClient,
 		doguClient:      doguClient,
 		client:          cl,
 		config:          &config,
 		bclient:         bclient,
 		rtclient:        rtclient,
-		exportWebhook:   webhook,
-		podRestarter:    podRestarter,
-		v2Controller:    v2Controller,
-		exportProvider:  exportProvider,
-	}, nil
+	}
+	if err := provider.configureMigration(clusterConfig); err != nil {
+		return nil, err
+	}
+	return provider, nil
+}
+
+// configureMigration shares the migration resource client across the APIs,
+// the optional webhook and the Pod restarter.
+func (m *multinodeControllerProvider) configureMigration(clusterConfig *rest.Config) error {
+	scheme := runtime.NewScheme()
+	schemeBuilder := runtime.NewSchemeBuilder(
+		doguv3.AddToScheme, componentv1.AddToScheme, serviceaccountv2.AddToScheme,
+		appsv1.AddToScheme, coreapi.AddToScheme,
+	)
+	if err := schemeBuilder.AddToScheme(scheme); err != nil {
+		return fmt.Errorf("register migration resource types: %w", err)
+	}
+
+	resources, err := rclient.New(clusterConfig, rclient.Options{Scheme: scheme})
+	if err != nil {
+		return fmt.Errorf("create migration resource client: %w", err)
+	}
+
+	namespace := m.config.Namespace
+	discover := discovery.New(resources)
+	versions := libdogu.NewDoguVersionRegistry(m.client.CoreV1().ConfigMaps(namespace))
+	// Both API generations share the readiness check and the endpoint switch.
+	modeCheck := export.NewModeCheck(namespace, discover, resources)
+	endpoints := export.NewEndpointSwitch(namespace, resources)
+	ownerConfiguration := configuration.NewOwnerConfigurationReader(namespace, resources)
+	m.v2Controller = apiv2.NewController(namespace, discover, versions, modeCheck, endpoints, ownerConfiguration)
+	m.exportProvider = export.NewMultinodeExportModeProvider(namespace, discover, resources, modeCheck, endpoints)
+
+	m.exportWebhook, err = newExportWebhook(*m.config, m.client, discover)
+	if err != nil {
+		return err
+	}
+	if m.exportWebhook != nil {
+		m.podRestarter = export.NewPodRestarter(namespace, discover, m.client.CoreV1().Pods(namespace))
+	}
+	return nil
 }
 
 // createControllers builds the Multinode API controllers and starts the export

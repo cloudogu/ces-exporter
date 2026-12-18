@@ -20,7 +20,7 @@ func TestComponentMountedClaimsUseBackupScope(t *testing.T) {
 	work.Labels = map[string]string{componentv1.ComponentNameLabelKey: "database"}
 	other := fixtureDeployment(fixtureMeta("other"), fixtureVolume("data", "other-data"))
 	other.Labels = map[string]string{componentv1.ComponentNameLabelKey: "other"}
-	marker := map[string]string{backupScopeLabel: ""}
+	marker := map[string]string{BackupScopeLabel: ""}
 	otherSet := fixtureStatefulSet(fixtureMeta("other-store"), 0, 1, *fixturePVC("data", marker))
 	otherSet.Labels = map[string]string{componentv1.ComponentNameLabelKey: "other"}
 	rs := fixtureReplicaSet(fixtureMeta("database-rs"))
@@ -79,7 +79,7 @@ func TestInventoryTemplateClaimFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Include a retained ordinal and vary the desired claim at the nonzero start.
-			marker := map[string]string{backupScopeLabel: ""}
+			marker := map[string]string{BackupScopeLabel: ""}
 			set := fixtureStatefulSet(fixtureMeta("store"), 3, 1, *fixturePVC("data", marker))
 			set.Labels = map[string]string{componentv1.ComponentNameLabelKey: "db"}
 			objects := []runtime.Object{fixtureComponent("db", "db", "", true), set, fixturePVC("data-store-0", marker)}

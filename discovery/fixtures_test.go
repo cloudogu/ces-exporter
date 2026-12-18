@@ -138,7 +138,7 @@ func fixtureComponent(name, release, deployNamespace string, stateful bool) *com
 	obj := &componentv1.Component{ObjectMeta: fixtureMeta(name)}
 	obj.Spec.Name = release
 	obj.Spec.DeployNamespace = deployNamespace
-	obj.Labels = map[string]string{statefulComponentLabel: strconv.FormatBool(stateful)}
+	obj.Labels = map[string]string{StatefulComponentLabel: strconv.FormatBool(stateful)}
 	return obj
 }
 
