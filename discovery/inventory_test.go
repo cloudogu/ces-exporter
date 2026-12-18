@@ -50,7 +50,7 @@ func TestInventoryMixedOwners(t *testing.T) {
 	componentWork := fixtureStatefulSet(fixtureMeta("database-set"), 0, 0, *fixturePVC("data", nil))
 	// Component metadata uses the operator's component label, while the PVC only needs backup scope.
 	componentWork.Labels = map[string]string{componentv1.ComponentNameLabelKey: "database"}
-	componentClaim := fixturePVC("data-database-set-0", map[string]string{backupScopeLabel: ""})
+	componentClaim := fixturePVC("data-database-set-0", map[string]string{BackupScopeLabel: ""})
 	retained := fixturePVC("home-modern-set-0", nil)
 	active := fixturePVC("home-modern-set-2", map[string]string{doguNameLabel: "modern-cr"})
 	active.OwnerReferences = []metav1.OwnerReference{fixtureRef("apps/v1", "StatefulSet", modernWork)}

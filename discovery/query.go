@@ -129,7 +129,7 @@ func (q *query) collectTemplateClaims(ctx context.Context, owner ownerCandidate,
 			return fmt.Errorf("%s %q claim template %q: %w", work.ref.Kind, work.ref.Name, template.Name, err)
 		}
 		if pvc == nil {
-			if _, marked := template.Labels[backupScopeLabel]; !marked {
+			if _, marked := template.Labels[BackupScopeLabel]; !marked {
 				return nil
 			}
 			return missingClaim(owner, work, name)
@@ -159,7 +159,7 @@ func (q *query) collectTemplateClaims(ctx context.Context, owner ownerCandidate,
 	}
 	// An absent component PVC is in scope only if its template declares
 	// the migration marker.
-	if _, marked := template.Labels[backupScopeLabel]; !marked {
+	if _, marked := template.Labels[BackupScopeLabel]; !marked {
 		return nil
 	}
 	if replicasFound == int64(work.replicas) {
@@ -253,7 +253,7 @@ func (o ownerCandidate) validateClaimLabels(pvc *corev1.PersistentVolumeClaim) e
 // qualifying workload references and returns ownership or block-mode errors.
 func (q *query) addClaim(owner ownerCandidate, work workload, pvc *corev1.PersistentVolumeClaim, ordinal *int32) error {
 	if owner.Category == Component {
-		if _, marked := pvc.Labels[backupScopeLabel]; !marked {
+		if _, marked := pvc.Labels[BackupScopeLabel]; !marked {
 			return nil
 		}
 	}

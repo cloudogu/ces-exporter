@@ -9,11 +9,12 @@ The basic migration process from one multinode CES instance to another multinode
 The API of the `ces-exporter` is described in the following OpenAPI specification: [openapi.yaml](./openapi.yaml)
 
 ### Second API generation (`/v2`)
-The routes under `/v2` exist only on Multinode instances. Classic answers them with 404. They require the same API key as the other routes. They cover V2 dogus, V3 dogus and components marked for migration. The data comes from the [PVC discovery](./discovery_en.md), the sidecars from the admission webhook.
+The routes under `/v2` exist only on Multinode instances. Classic answers them with 404. They require the same API key as the other routes. They cover V2 dogus, V3 dogus and components marked for migration. For volume exports, [PVC discovery](./discovery_en.md) identifies the PVCs and the admission webhook injects the sidecars. Configuration requests read directly from the exporter namespace independently of export mode.
 
 | Route | Purpose | Response |
 |---|---|---|
 | `GET /v2/resources` | Inventory of all dogus and components | Category and version of each entry |
+| `GET /v2/configuration/{ownerType}/{ownerName}` | Configuration of a V3 dogu or a component marked with `stateful-component=true` | ConfigMaps and Secrets. Regular component resources require `backup-scope`. Associated credential Secrets are exported even without the label. Dogu responses also include `doguValues` |
 | `GET /v2/export/{ownerType}/{ownerName}` | Migration PVCs of one owner | Export endpoint and path in the sidecar (`/export/<pvcName>`) of each PVC |
 | `GET /v2/export/mode` | Readiness of the export mode | `active` when the export mode is enabled in the webhook ConfigMap and every export Pod is `Ready` with an injected sidecar. Otherwise `inactive` with the first reason |
 | `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` | Switch to an export endpoint | Exporter port after a successful check, otherwise 503 |

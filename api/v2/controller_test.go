@@ -155,7 +155,7 @@ func (f apiFixture) start(t *testing.T) apiServer {
 		return gateway(server.selector(t)[exportendpoint.LabelKey])
 	}
 	selector := export.NewEndpointSwitch(testNamespace, cluster, export.WithBannerReader(readBanner), export.WithBackoff(time.Millisecond, 5*time.Millisecond, testTimeout))
-	controller := NewController(testNamespace, f.discovery, f.versions, nil, selector)
+	controller := NewController(testNamespace, f.discovery, f.versions, nil, selector, nil)
 	server.mux = http.NewServeMux()
 	controller.Register(server.mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
 	return server
@@ -402,7 +402,7 @@ func TestGetExportMode(t *testing.T) {
 				return tc.status, tc.err
 			})
 			mux := http.NewServeMux()
-			NewController(testNamespace, nil, nil, reader, nil).Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
+			NewController(testNamespace, nil, nil, reader, nil, nil).Register(mux, func(next http.HandlerFunc) http.HandlerFunc { return next })
 			recorder := httptest.NewRecorder()
 			mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v2/export/mode", nil))
 			require.Equal(t, tc.wantCode, recorder.Code)

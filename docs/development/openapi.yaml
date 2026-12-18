@@ -198,6 +198,83 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /v2/configuration/{ownerType}/{ownerName}:
+    get:
+      summary: Exports the configuration of one Multinode migration owner.
+      description: |
+        Reads the owner CR and its configuration from the configured exporter namespace.
+        For a Dogu with spec.doguApiVersion v3, selects ConfigMaps and Secrets with a
+        matching k8s.cloudogu.com/dogu.name label and includes spec.values and
+        spec.mappedValues. For a Component with k8s.cloudogu.com/stateful-component
+        set to "true", selects ConfigMaps and Secrets with a matching
+        k8s.cloudogu.com/component.name label. Regular component ConfigMaps and
+        Secrets must also carry k8s.cloudogu.com/backup-scope, with any value.
+        A ServiceAccountRequest (k8s.cloudogu.com/v2) identifies the owner by
+        spec.consumerType (Dogu or Component) and spec.consumer. Its status.secretRef.name
+        identifies the credential Secret. The Secret's controller reference must match
+        the request's API group, kind, name and UID, even for a Secret selected by label.
+        A credential Secret owned by the requested Component is included even without
+        k8s.cloudogu.com/backup-scope.
+        Requests without a status reference or whose referenced Secret is missing are skipped.
+        Each resource appears once, sorted by kind and name. Kubernetes reads
+        span multiple objects and may observe changes during the request.
+      tags: [Configuration]
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: path
+          name: ownerType
+          required: true
+          schema:
+            type: string
+            enum: [dogu, component]
+        - in: path
+          name: ownerName
+          required: true
+          description: The exact metadata.name of the CR, a Kubernetes DNS subdomain.
+          schema:
+            type: string
+            maxLength: 253
+            pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+      responses:
+        "200":
+          description: The complete configuration. An eligible owner may have an empty resources array.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerConfiguration'
+        "400":
+          description: Invalid owner type or name in the matched route.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "404":
+          description: The owner does not exist in the exporter namespace or is ineligible for this route.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "409":
+          description: Conflicting ownership prevents a safe export. No configuration is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "500":
+          description: A required Kubernetes read or the response encoding failed. No configuration is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /v2/export/mode:
     get:
       summary: Reports whether the export mode is ready
@@ -497,9 +574,67 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             code: 401
-            message: "Unauthoorized access message"
+            message: "Unauthorized"
 
   schemas:
+    OwnerConfiguration:
+      type: object
+      additionalProperties: false
+      required: [resources]
+      properties:
+        resources:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/ExportedConfigMap'
+              - $ref: '#/components/schemas/ExportedSecret'
+        doguValues:
+          type: object
+          description: Present for V3 Dogus only. Absent source fields are omitted and empty objects are preserved.
+          additionalProperties: false
+          properties:
+            values:
+              description: The Dogu's spec.values as arbitrary JSON.
+            mappedValues:
+              type: object
+              additionalProperties:
+                type: string
+    ExportedConfigMap:
+      type: object
+      additionalProperties: false
+      required: [kind, name, data, binaryData]
+      properties:
+        kind:
+          const: ConfigMap
+        name:
+          type: string
+        data:
+          type: object
+          additionalProperties:
+            type: string
+        binaryData:
+          $ref: '#/components/schemas/ConfigurationByteData'
+    ExportedSecret:
+      type: object
+      additionalProperties: false
+      required: [kind, name, type, data]
+      properties:
+        kind:
+          const: Secret
+        name:
+          type: string
+        type:
+          type: string
+          description: The Kubernetes Secret type, including custom types.
+        data:
+          $ref: '#/components/schemas/ConfigurationByteData'
+    ConfigurationByteData:
+      type: object
+      additionalProperties:
+        type: string
+        contentEncoding: base64
+        description: RFC 4648 standard Base64 with padding when required.
+
     ExportModeStatus:
       type: object
       properties:
@@ -621,7 +756,7 @@ components:
       type: object
       properties:
         code:
-          type: string
+          type: integer
         message:
           type: string
       required:
