@@ -33,3 +33,6 @@ annotations:
   # Dependency for the service discovery.
   # Allow all versions up to next major version to avoid breaking changes
   "k8s.cloudogu.com/ces-dependency/k8s-service-discovery": ">=6.1.0 <7.0.0"
+  # Dependency for the ServiceAccountRequest CRD (k8s.cloudogu.com/v2), read by the configuration export.
+  # Allow all versions up to next major version to avoid breaking changes
+  "k8s.cloudogu.com/ces-dependency/k8s-serviceaccount-crd": ">=2.0.1 <3.0.0"
