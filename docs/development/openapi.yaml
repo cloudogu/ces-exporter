@@ -136,6 +136,14 @@ paths:
         On Multinode, isActive is true exactly when GET /v2/export/mode reports
         "active" (provisioning through the admission webhook).
       tags: [ Export-Mode ]
+      parameters:
+        - name: excludeDogu
+          in: query
+          description: Repeat for each short or qualified Dogu name to skip during Multinode PVC discovery.
+          schema:
+            type: array
+            items:
+              type: string
       responses:
         "200":
           description: A JSON object with showing if the export-mode is active
@@ -158,6 +166,14 @@ paths:
         their configured versions and workload replica counts. Resources can appear without PVCs.
         Only Multinode instances offer the v2 routes, Classic instances answer them with 404.
       tags: [ Export v2 ]
+      parameters:
+        - name: excludeDogu
+          in: query
+          description: Repeat for each short or qualified Dogu name to skip during Multinode PVC discovery.
+          schema:
+            type: array
+            items:
+              type: string
       responses:
         "200":
           description: The resource inventory
@@ -173,6 +189,7 @@ paths:
                   category: doguv3
                   version: 3.96.4-2
                   doguName: nexus
+                  pvcs: [{ pvcName: data-nexus-0, capacityBytes: 21474836480 }]
                   workloads:
                     - kind: Deployment
                       name: nexus
@@ -185,8 +202,10 @@ paths:
                   category: doguv2
                   version: 6.0.6-1
                   doguName: official/redmine
+                  pvcs: [{ pvcName: redmine, capacityBytes: 10737418240 }]
                 - ownerType: component
                   ownerName: k8s-lop-idp
+                  pvcs: []
                   category: component
                   version: 1.2.0
         "401":
@@ -208,6 +227,14 @@ paths:
         with an injected exporter sidecar. Otherwise it reports `inactive` and names the first reason. The ConfigMap
         alone does not make the mode active.
       tags: [ Export v2 ]
+      parameters:
+        - name: excludeDogu
+          in: query
+          description: Repeat for each short or qualified Dogu name to skip during Multinode PVC discovery.
+          schema:
+            type: array
+            items:
+              type: string
       responses:
         "200":
           description: The readiness of the export mode
@@ -513,6 +540,21 @@ components:
     Resource:
       type: object
       properties:
+        pvcs:
+          type: array
+          description: Migration claims for this owner. Empty for excluded Dogus and resources without claims.
+          items:
+            type: object
+            required: [ pvcName ]
+            properties:
+              pvcName:
+                type: string
+                minLength: 1
+              capacityBytes:
+                type: integer
+                format: int64
+                minimum: 1
+                description: Confirmed status.capacity.storage in bytes. Omitted if unavailable. Never derived from the requested size.
         ownerType:
           type: string
           enum: [ dogu, component ]
@@ -548,7 +590,7 @@ components:
                 minimum: 0
                 description: Configured spec.replicas, defaulting to 1 if omitted in Kubernetes.
             required: [ kind, name, desiredReplicas ]
-      required: [ ownerType, ownerName, category, version ]
+      required: [ ownerType, ownerName, category, version, pvcs ]
       allOf:
         - if:
             properties:
@@ -746,6 +788,9 @@ components:
     ModeStatus:
       type: object
       properties:
+        reason:
+          type: string
+          description: Reason for an inactive Multinode export mode, when available.
         isActive:
           type: boolean
       required:

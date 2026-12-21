@@ -21,6 +21,13 @@ type Resource struct {
 	Version   string              `json:"version"`
 	DoguName  string              `json:"doguName,omitempty"`
 	Workloads *[]ResourceWorkload `json:"workloads,omitempty"`
+	PVCs      []ResourcePVC       `json:"pvcs"`
+}
+
+// ResourcePVC describes a migration claim within its owning resource.
+type ResourcePVC struct {
+	PVCName       string `json:"pvcName"`
+	CapacityBytes int64  `json:"capacityBytes,omitempty"`
 }
 
 // ResourceWorkload describes a controller and its configured replica count.

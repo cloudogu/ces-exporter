@@ -157,7 +157,7 @@ func (s mnServer) selector(t *testing.T) map[string]string {
 
 func TestMultinodeGetExportMode(t *testing.T) {
 	t.Run("is active exactly when the readiness check reports active", func(t *testing.T) {
-		for state, body := range map[ModeState]string{ModeActive: `{"isActive":true}`, ModeInactive: `{"isActive":false}`} {
+		for state, body := range map[ModeState]string{ModeActive: `{"isActive":true}`, ModeInactive: `{"isActive":false,"reason":"any"}`} {
 			server := mnFixture{mode: fixedModeStatus{status: ModeStatus{State: state, Reason: "any"}}}.start(t)
 
 			rr := server.serve(http.MethodGet, "/export/mode")

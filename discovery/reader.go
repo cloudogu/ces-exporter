@@ -75,6 +75,7 @@ func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidat
 		if err != nil {
 			return nil, err
 		}
+		dogus = q.filterDogus(ctx, dogus)
 		if selected[DoguV3] {
 			owners = append(owners, q.ownersV3(dogus)...)
 		}
@@ -99,6 +100,51 @@ type doguResource struct {
 	shortName    string
 	version      doguv3api.DoguApiVersion
 	volumeStatus []doguv3api.VolumeStatus
+}
+
+type excludedDogusKey struct{}
+
+// WithExcludedDogus restricts claim discovery for one migration request.
+func WithExcludedDogus(ctx context.Context, names []string) context.Context {
+	if len(names) == 0 {
+		return ctx
+	}
+
+	excluded := make(map[string]bool, len(names))
+	for _, name := range names {
+		if short := shortDoguName(name); short != "" {
+			excluded[short] = true
+		}
+	}
+
+	return context.WithValue(ctx, excludedDogusKey{}, excluded)
+}
+
+// Keep ownership evidence for shared claims without reading or validating
+// the PVCs belonging only to excluded dogus.
+func (q *query) filterDogus(ctx context.Context, dogus []doguResource) []doguResource {
+	excluded, _ := ctx.Value(excludedDogusKey{}).(map[string]bool)
+	if len(excluded) == 0 {
+		return dogus
+	}
+
+	q.excludedClaims = make(map[string]string)
+
+	return slices.DeleteFunc(dogus, func(dogu doguResource) bool {
+		if !excluded[dogu.name] && !excluded[dogu.shortName] {
+			return false
+		}
+
+		if dogu.version == doguv3api.DoguApiVersionV3 {
+			for _, volume := range dogu.volumeStatus {
+				q.excludedClaims[volume.ClaimName] = dogu.name
+			}
+		} else {
+			q.excludedClaims[dogu.name] = dogu.name
+		}
+
+		return true
+	})
 }
 
 // listDogus reads the fields needed to identify and classify Dogu CRs.

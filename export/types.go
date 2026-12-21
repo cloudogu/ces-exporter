@@ -7,5 +7,6 @@ type doguExport struct {
 }
 
 type exportModeStatus struct {
-	IsActive bool `json:"isActive"`
+	Reason   string `json:"reason,omitempty"`
+	IsActive bool   `json:"isActive"`
 }

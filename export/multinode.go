@@ -131,5 +131,8 @@ func (m MultinodeExportModeProvider) GetExportMode(ctx context.Context) (*export
 		return nil, err
 	}
 
-	return &exportModeStatus{IsActive: status.State == ModeActive}, nil
+	if status.State == ModeActive {
+		return &exportModeStatus{IsActive: true}, nil
+	}
+	return &exportModeStatus{Reason: status.Reason}, nil
 }

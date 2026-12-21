@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- [ces-importer#160] Include confirmed PVC capacities in `GET /v2/resources` and support Dogu exclusions during migration discovery.
 - [#74] add discovery for getting pvc for doguV2, doguV3 and labeled components
 - [#77] add v2 exporter API routes:
   - `GET /v2/resources` and `GET /v2/export/{ownerType}/{ownerName}` for Multinode instances

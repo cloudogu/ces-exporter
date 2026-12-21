@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -214,6 +215,10 @@ func TestGetResources(t *testing.T) {
 		version, err := core.ParseVersion("6.0.5-1")
 		require.NoError(t, err)
 		f := apiFixture{
+			discovery: fakeDiscovery{inventory: discovery.Inventory{Claims: []discovery.Claim{
+				{ClaimKey: discovery.ClaimKey{OwnerType: discovery.OwnerDogu, OwnerName: "nexus", PVCName: "data"}, CapacityBytes: 21474836480},
+				{ClaimKey: discovery.ClaimKey{OwnerType: discovery.OwnerDogu, OwnerName: "nexus", PVCName: "logs"}},
+			}}},
 			versions: testRegistry{cesdogu.NewSimpleNameVersion("redmine", version)},
 			crs: []runtime.Object{
 				v3Dogu("nexus", "3.96.4-2", doguv3.DoguApiVersionV3),
@@ -233,10 +238,10 @@ func TestGetResources(t *testing.T) {
 
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, `[
-			{"ownerType":"component","ownerName":"k8s-lop-idp","category":"component","version":"1.2.0"},
-			{"ownerType":"dogu","ownerName":"redmine","category":"doguv2","version":"6.0.5-1","doguName":"official/redmine"},
-			{"ownerType":"dogu","ownerName":"empty","category":"doguv3","version":"1.2.3","doguName":"empty","workloads":[]},
-			{"ownerType":"dogu","ownerName":"nexus","category":"doguv3","version":"3.96.4-2","doguName":"nexus","workloads":[
+			{"pvcs":[],"ownerType":"component","ownerName":"k8s-lop-idp","category":"component","version":"1.2.0"},
+			{"pvcs":[],"ownerType":"dogu","ownerName":"redmine","category":"doguv2","version":"6.0.5-1","doguName":"official/redmine"},
+			{"pvcs":[],"ownerType":"dogu","ownerName":"empty","category":"doguv3","version":"1.2.3","doguName":"empty","workloads":[]},
+			{"pvcs":[{"pvcName":"data","capacityBytes":21474836480},{"pvcName":"logs"}],"ownerType":"dogu","ownerName":"nexus","category":"doguv3","version":"3.96.4-2","doguName":"nexus","workloads":[
 				{"kind":"Deployment","name":"nexus","desiredReplicas":1},
 				{"kind":"StatefulSet","name":"nexus-db","desiredReplicas":0}
 			]}
@@ -585,4 +590,29 @@ func (s apiServer) selector(t *testing.T) map[string]string {
 	var service corev1.Service
 	require.NoError(t, s.cluster.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: "ces-exporter-dogu-exporter"}, &service))
 	return service.Spec.Selector
+}
+
+func TestResourcesWithClaimDiscovery(t *testing.T) {
+	modern := v3Dogu("nexus", "1.2.3", doguv3.DoguApiVersionV3)
+	modern.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "data"}}
+	excluded := v3Dogu("skip", "1.2.3", doguv3.DoguApiVersionV3)
+	excluded.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "missing"}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: testNamespace}}
+	pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}
+	server := apiFixture{crs: []runtime.Object{modern, excluded, pvc}}.start(t)
+	controller := NewController(testNamespace, discovery.New(server.cluster), nil, nil, nil)
+	request := func(url string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		controller.GetResources(rr, httptest.NewRequest(http.MethodGet, url, nil))
+		return rr
+	}
+	conflict := request("/v2/resources")
+	require.Equal(t, http.StatusConflict, conflict.Code)
+	require.Contains(t, conflict.Body.String(), "missing")
+	rr := request("/v2/resources?excludeDogu=official%2Fskip")
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.JSONEq(t, `[
+ {"ownerType":"dogu","ownerName":"nexus","category":"doguv3","version":"1.2.3","doguName":"nexus","workloads":[],"pvcs":[{"pvcName":"data","capacityBytes":21474836480}]},
+ {"ownerType":"dogu","ownerName":"skip","category":"doguv3","version":"1.2.3","doguName":"skip","workloads":[],"pvcs":[]}
+ ]`, rr.Body.String())
 }

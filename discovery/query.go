@@ -17,13 +17,14 @@ import (
 // lookup. Methods receive the request context for API reads. Callers discard
 // the query state on required read or validation failures.
 type query struct {
-	reader     *Reader
-	namespace  string
-	claims     map[string]*Claim
-	pvcs       map[string]*corev1.PersistentVolumeClaim
-	pvcsListed bool
-	workloads  map[ResourceRef]workload
-	workOwners map[ResourceRef]Owner
+	excludedClaims map[string]string
+	reader         *Reader
+	namespace      string
+	claims         map[string]*Claim
+	pvcs           map[string]*corev1.PersistentVolumeClaim
+	pvcsListed     bool
+	workloads      map[ResourceRef]workload
+	workOwners     map[ResourceRef]Owner
 
 	v2Owners    []ownerCandidate
 	v2Target    *ownerCandidate
@@ -294,6 +295,11 @@ func (claim *Claim) addWorkload(work workload, pvc *corev1.PersistentVolumeClaim
 // inventoryClaim returns the existing entry for a file-backed PVC or creates
 // one with an empty workload list. It rejects conflicting ownership and block mode.
 func (q *query) inventoryClaim(key ClaimKey, pvc *corev1.PersistentVolumeClaim) (*Claim, error) {
+	if other, ok := q.excludedClaims[key.PVCName]; ok {
+		return nil, fmt.Errorf("%w: PVC %q is claimed by %s %q and excluded dogu %q",
+			ErrConflictingOwnership, key.PVCName, key.OwnerType, key.OwnerName, other)
+	}
+
 	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == corev1.PersistentVolumeBlock {
 		return nil, fmt.Errorf("%w: PVC %q for %s %q", ErrUnsupportedBlockPVC, pvc.Name, key.OwnerType, key.OwnerName)
 	}
@@ -305,6 +311,13 @@ func (q *query) inventoryClaim(key ClaimKey, pvc *corev1.PersistentVolumeClaim) 
 		return claim, nil
 	}
 	claim := &Claim{ClaimKey: key, Workloads: []ClaimWorkload{}}
+
+	capacity := pvc.Status.Capacity.Storage()
+	if capacity.Sign() > 0 && capacity.CmpInt64(1<<63-1) <= 0 {
+		claim.CapacityBytes = capacity.Value()
+	}
+
 	q.claims[key.PVCName] = claim
+
 	return claim, nil
 }

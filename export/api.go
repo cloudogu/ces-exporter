@@ -3,8 +3,10 @@ package export
 import (
 	"context"
 	"fmt"
-	"github.com/cloudogu/ces-exporter/core"
 	"net/http"
+
+	"github.com/cloudogu/ces-exporter/core"
+	"github.com/cloudogu/ces-exporter/discovery"
 )
 
 const (
@@ -54,7 +56,7 @@ func (m *Controller) SetExportDogu(w http.ResponseWriter, r *http.Request) {
 
 func (m *Controller) GetExportMode(w http.ResponseWriter, r *http.Request) {
 	// delegate call to multinode or classic provider
-	mode, err := m.provider.GetExportMode(r.Context())
+	mode, err := m.provider.GetExportMode(discovery.WithExcludedDogus(r.Context(), r.URL.Query()["excludeDogu"]))
 
 	// internal error if provider fails
 	if err != nil {
