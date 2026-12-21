@@ -13,7 +13,7 @@ import (
 // ownersComponent selects Components marked stateful in the queried namespace.
 func (q *query) ownersComponent(ctx context.Context, ownerName string) ([]ownerCandidate, error) {
 	var list componentv1.ComponentList
-	opts := []client.ListOption{client.InNamespace(q.namespace), client.MatchingLabels{statefulComponentLabel: "true"}}
+	opts := []client.ListOption{client.InNamespace(q.namespace), client.MatchingLabels{StatefulComponentLabel: "true"}}
 	if ownerName != "" {
 		opts = append(opts, client.MatchingFields{"metadata.name": ownerName})
 	}

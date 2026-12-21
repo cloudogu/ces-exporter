@@ -9,11 +9,12 @@ Der grundlegende Ablauf der Migration von einer Multinode CES-Instanz in eine an
 Die API des `ces-exporter` ist in der folgenden OpenAPI-Spezifikation beschrieben: [openapi.yaml](./openapi.yaml) 
 
 ### Zweite API-Generation (`/v2`)
-Die Routen unter `/v2` gibt es nur auf Multinode-Instanzen. Auf Classic antworten sie mit 404. Sie verlangen denselben API-Key wie die übrigen Routen. Sie decken V2-Dogus, V3-Dogus und für die Migration markierte Komponenten ab. Die Daten stammen aus der [PVC-Discovery](./discovery_de.md), die Sidecars aus dem [Admission Webhook](./admission-webhook_de.md).
+Die Routen unter `/v2` gibt es nur auf Multinode-Instanzen. Auf Classic antworten sie mit 404. Sie verlangen denselben API-Key wie die übrigen Routen. Sie decken V2-Dogus, V3-Dogus und für die Migration markierte Komponenten ab. Für den Volume-Export ermittelt die [PVC-Discovery](./discovery_de.md) die PVCs und der [Admission Webhook](./admission-webhook_de.md) injiziert die Sidecars. Der Konfigurationsabruf liest direkt aus dem Exporter-Namespace und funktioniert unabhängig vom Exportmodus.
 
 | Route | Zweck | Antwort |
 |---|---|---|
 | `GET /v2/resources` | Inventar aller Dogus und Komponenten | Kategorie und Version je Eintrag |
+| `GET /v2/configuration/{ownerType}/{ownerName}` | Konfiguration eines V3-Dogus oder einer mit `stateful-component=true` markierten Komponente | ConfigMaps und Secrets. Bei Komponenten gilt `backup-scope` für reguläre Ressourcen. Zugeordnete Credential-Secrets werden auch ohne das Label exportiert. Bei Dogus zusätzlich `doguValues` |
 | `GET /v2/export/{ownerType}/{ownerName}` | Migrationsrelevante PVCs eines Eigentümers | Export-Endpunkt und Pfad im Sidecar (`/export/<pvcName>`) je PVC |
 | `GET /v2/export/mode` | Bereitschaft des Exportmodus | `active`, wenn der Exportmodus in der Webhook-ConfigMap aktiv ist und alle Export-Pods mit injiziertem Sidecar `Ready` sind. Sonst `inactive` mit dem ersten Grund |
 | `POST /v2/export/{ownerType}/{ownerName}/{endpointId}` | Umschalten auf einen Export-Endpunkt | Exporter-Port nach erfolgreicher Prüfung, sonst 503 |

@@ -65,7 +65,7 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 			// Leave the other desired ordinals absent. ResolvePod only evaluates the supplied pod.
 			template := fixturePVC("data", nil)
 			if tc.marker {
-				template.Labels = map[string]string{backupScopeLabel: "backup"}
+				template.Labels = map[string]string{BackupScopeLabel: "backup"}
 			}
 			set := fixtureStatefulSet(fixtureMeta("store"), 3, 5, *template)
 			dogu := fixtureDogu("owner", "official/store", doguv3.DoguApiVersionV3)
@@ -79,7 +79,7 @@ func TestResolvePodStatefulClaim(t *testing.T) {
 			}
 			objects := []runtime.Object{owner, set}
 			if tc.pvc {
-				objects = append(objects, fixturePVC(tc.claimName, map[string]string{backupScopeLabel: ""}))
+				objects = append(objects, fixturePVC(tc.claimName, map[string]string{BackupScopeLabel: ""}))
 			}
 			pod := fixturePod(tc.podName, []metav1.OwnerReference{fixtureRef("apps/v1", "StatefulSet", set)}, fixtureVolume("data", tc.claimName))
 			f := newDiscoveryFixture(t, objects...)

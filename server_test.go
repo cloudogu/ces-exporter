@@ -59,6 +59,7 @@ func Test_createServer(t *testing.T) {
 
 		for _, route := range []struct{ method, target string }{
 			{http.MethodGet, "/ces-exporter/v2/resources"},
+			{http.MethodGet, "/ces-exporter/v2/configuration/dogu/nexus"},
 			{http.MethodGet, "/ces-exporter/v2/export/mode"},
 			{http.MethodGet, "/ces-exporter/v2/export/dogu/nexus"},
 			{http.MethodPost, "/ces-exporter/v2/export/dogu/nexus/statefulset.nexus.0"},
@@ -90,9 +91,11 @@ func Test_createServer(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Equal(t, "healthy", rr.Body.String())
 
-		rr = httptest.NewRecorder()
-		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/ces-exporter/v2/resources", nil))
-		require.Equal(t, http.StatusNotFound, rr.Code, "classic sources do not offer the v2 API")
+		for _, path := range []string{"/ces-exporter/v2/resources", "/ces-exporter/v2/configuration/dogu/nexus"} {
+			rr = httptest.NewRecorder()
+			router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusNotFound, rr.Code, "classic sources do not offer the v2 API")
+		}
 
 		rr = httptest.NewRecorder()
 		router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/ces-exporter/v2/export/dogu/nexus/statefulset.nexus.0", nil))
