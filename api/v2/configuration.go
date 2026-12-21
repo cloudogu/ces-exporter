@@ -10,6 +10,7 @@ import (
 	"github.com/cloudogu/ces-exporter/configuration"
 	"github.com/cloudogu/ces-exporter/core"
 	"github.com/cloudogu/ces-exporter/discovery"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/validation"
 )
 
@@ -43,11 +44,11 @@ func (c *Controller) GetOwnerConfiguration(w http.ResponseWriter, r *http.Reques
 	case errors.Is(err, configuration.ErrConfigurationOwnership):
 		core.ErrorResponse(w, http.StatusConflict, configuration.ErrConfigurationOwnership.Error())
 		return
-    case err != nil:
-        // Kubernetes errors may contain Secret data. Log only the reason, never err.Error().
-        slog.Error("failed to read owner configuration", "ownerType", ownerType, "ownerName", name, "reason", apierrors.ReasonForError(err))
-        core.ErrorResponse(w, http.StatusInternalServerError, errReadConfiguration.Error())
-        return
+	case err != nil:
+		// Kubernetes errors may contain Secret data. Log only the reason, never err.Error().
+		slog.Error("failed to read owner configuration", "ownerType", ownerType, "ownerName", name, "reason", apierrors.ReasonForError(err))
+		core.ErrorResponse(w, http.StatusInternalServerError, errReadConfiguration.Error())
+		return
 	}
 
 	body, err := json.Marshal(result)
