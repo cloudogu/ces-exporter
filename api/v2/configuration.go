@@ -43,10 +43,11 @@ func (c *Controller) GetOwnerConfiguration(w http.ResponseWriter, r *http.Reques
 	case errors.Is(err, configuration.ErrConfigurationOwnership):
 		core.ErrorResponse(w, http.StatusConflict, configuration.ErrConfigurationOwnership.Error())
 		return
-	case err != nil:
-		// Kubernetes errors may contain Secret data. Only log and return fixed messages.
-		core.InternalServerErrorResponse(w, errReadConfiguration)
-		return
+    case err != nil:
+        // Kubernetes errors may contain Secret data. Log only the reason, never err.Error().
+        slog.Error("failed to read owner configuration", "ownerType", ownerType, "ownerName", name, "reason", apierrors.ReasonForError(err))
+        core.ErrorResponse(w, http.StatusInternalServerError, errReadConfiguration.Error())
+        return
 	}
 
 	body, err := json.Marshal(result)
