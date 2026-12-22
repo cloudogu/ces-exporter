@@ -51,7 +51,7 @@ func (f fakeDiscovery) Resources(ctx context.Context, namespace string, versions
 	return f.reader.Resources(ctx, namespace, versions)
 }
 
-func (f fakeDiscovery) Inventory(_ context.Context, namespace string, _ ...discovery.Category) (discovery.Inventory, error) {
+func (f fakeDiscovery) Inventory(_ context.Context, namespace string, _ ...discovery.QueryOption) (discovery.Inventory, error) {
 	if namespace != testNamespace {
 		return discovery.Inventory{}, nil
 	}
@@ -385,7 +385,7 @@ func TestGetOwnerExports(t *testing.T) {
 
 type exportModeReaderFunc func(context.Context) (export.ModeStatus, error)
 
-func (f exportModeReaderFunc) Status(ctx context.Context) (export.ModeStatus, error) {
+func (f exportModeReaderFunc) Status(ctx context.Context, _ []string) (export.ModeStatus, error) {
 	return f(ctx)
 }
 

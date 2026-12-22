@@ -29,7 +29,8 @@ type Discovery interface {
 	// Inventory selects V2 data PVCs by Dogu CR name and associates available workloads.
 	// It reads V3 claims and workloads from Dogu volume status and follows labeled
 	// Component workloads, including claims from inactive StatefulSet replicas.
-	Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error)
+	// Options restrict the categories and Dogus it considers.
+	Inventory(ctx context.Context, namespace string, opts ...QueryOption) (Inventory, error)
 
 	// InventoryForOwner selects an eligible Dogu or Component by its CR name.
 	// An absent or ineligible owner yields an empty inventory. An eligible

@@ -25,7 +25,7 @@ type fixedPodInventory struct {
 }
 
 // Inventory returns the fixture inventory without querying Kubernetes.
-func (d fixedPodInventory) Inventory(context.Context, string, ...discovery.Category) (discovery.Inventory, error) {
+func (d fixedPodInventory) Inventory(context.Context, string, ...discovery.QueryOption) (discovery.Inventory, error) {
 	return d.inventory, d.err
 }
 

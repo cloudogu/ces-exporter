@@ -48,10 +48,10 @@ func (_m *MockDiscovery) EXPECT() *MockDiscovery_Expecter {
 }
 
 // Inventory provides a mock function for the type MockDiscovery
-func (_mock *MockDiscovery) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
+func (_mock *MockDiscovery) Inventory(ctx context.Context, namespace string, opts ...QueryOption) (Inventory, error) {
 	var tmpRet mock.Arguments
-	if len(categories) > 0 {
-		tmpRet = _mock.Called(ctx, namespace, categories)
+	if len(opts) > 0 {
+		tmpRet = _mock.Called(ctx, namespace, opts)
 	} else {
 		tmpRet = _mock.Called(ctx, namespace)
 	}
@@ -63,16 +63,16 @@ func (_mock *MockDiscovery) Inventory(ctx context.Context, namespace string, cat
 
 	var r0 Inventory
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, ...Category) (Inventory, error)); ok {
-		return returnFunc(ctx, namespace, categories...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, ...QueryOption) (Inventory, error)); ok {
+		return returnFunc(ctx, namespace, opts...)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, ...Category) Inventory); ok {
-		r0 = returnFunc(ctx, namespace, categories...)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, ...QueryOption) Inventory); ok {
+		r0 = returnFunc(ctx, namespace, opts...)
 	} else {
 		r0 = ret.Get(0).(Inventory)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, ...Category) error); ok {
-		r1 = returnFunc(ctx, namespace, categories...)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, ...QueryOption) error); ok {
+		r1 = returnFunc(ctx, namespace, opts...)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -87,13 +87,13 @@ type MockDiscovery_Inventory_Call struct {
 // Inventory is a helper method to define mock.On call
 //   - ctx context.Context
 //   - namespace string
-//   - categories ...Category
-func (_e *MockDiscovery_Expecter) Inventory(ctx any, namespace any, categories ...any) *MockDiscovery_Inventory_Call {
+//   - opts ...QueryOption
+func (_e *MockDiscovery_Expecter) Inventory(ctx any, namespace any, opts ...any) *MockDiscovery_Inventory_Call {
 	return &MockDiscovery_Inventory_Call{Call: _e.mock.On("Inventory",
-		append([]any{ctx, namespace}, categories...)...)}
+		append([]any{ctx, namespace}, opts...)...)}
 }
 
-func (_c *MockDiscovery_Inventory_Call) Run(run func(ctx context.Context, namespace string, categories ...Category)) *MockDiscovery_Inventory_Call {
+func (_c *MockDiscovery_Inventory_Call) Run(run func(ctx context.Context, namespace string, opts ...QueryOption)) *MockDiscovery_Inventory_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -103,10 +103,10 @@ func (_c *MockDiscovery_Inventory_Call) Run(run func(ctx context.Context, namesp
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 []Category
-		var variadicArgs []Category
+		var arg2 []QueryOption
+		var variadicArgs []QueryOption
 		if len(args) > 2 {
-			variadicArgs = args[2].([]Category)
+			variadicArgs = args[2].([]QueryOption)
 		}
 		arg2 = variadicArgs
 		run(
@@ -123,7 +123,7 @@ func (_c *MockDiscovery_Inventory_Call) Return(inventory Inventory, err error) *
 	return _c
 }
 
-func (_c *MockDiscovery_Inventory_Call) RunAndReturn(run func(ctx context.Context, namespace string, categories ...Category) (Inventory, error)) *MockDiscovery_Inventory_Call {
+func (_c *MockDiscovery_Inventory_Call) RunAndReturn(run func(ctx context.Context, namespace string, opts ...QueryOption) (Inventory, error)) *MockDiscovery_Inventory_Call {
 	_c.Call.Return(run)
 	return _c
 }

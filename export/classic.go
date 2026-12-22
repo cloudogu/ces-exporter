@@ -65,7 +65,8 @@ func (c *ClassicExportModeProvider) SetExportDogu(_ context.Context, doguName st
 	return dE, nil
 }
 
-func (c *ClassicExportModeProvider) GetExportMode(ctx context.Context) (*exportModeStatus, error) {
+// GetExportMode ignores excluded dogus, they only apply to Multinode discovery.
+func (c *ClassicExportModeProvider) GetExportMode(ctx context.Context, _ []string) (*exportModeStatus, error) {
 	// Get all dogus
 	dogus, err := c.execClient.GetAllDogus()
 	if err != nil {

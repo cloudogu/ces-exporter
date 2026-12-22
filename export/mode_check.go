@@ -44,8 +44,8 @@ func NewModeCheck(namespace string, discover discovery.Discovery, resources clie
 }
 
 // Status checks the export mode. The ConfigMap alone is no proof of
-// readiness. Failures that leave the readiness unknown are returned as errors.
-func (c *ModeCheck) Status(ctx context.Context) (ModeStatus, error) {
+// readiness. Excluded dogus are not checked. Failures that leave the readiness unknown are returned as errors.
+func (c *ModeCheck) Status(ctx context.Context, excludedDogus []string) (ModeStatus, error) {
 	var configMap corev1.ConfigMap
 	err := c.resources.Get(ctx, client.ObjectKey{Namespace: c.namespace, Name: exportwebhook.ModeConfigMapName}, &configMap)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -56,7 +56,7 @@ func (c *ModeCheck) Status(ctx context.Context) (ModeStatus, error) {
 		return inactive("export mode is not enabled in ConfigMap %q", exportwebhook.ModeConfigMapName), nil
 	}
 
-	inventory, err := c.discovery.Inventory(ctx, c.namespace)
+	inventory, err := c.discovery.Inventory(ctx, c.namespace, discovery.WithoutDogus(excludedDogus...))
 	if err != nil {
 		return inactive("failed discover export Pods: %v", err), nil
 	}

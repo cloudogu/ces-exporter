@@ -109,8 +109,8 @@ func (_c *MockProvider_GetExportDogu_Call) RunAndReturn(run func(ctx context.Con
 }
 
 // GetExportMode provides a mock function for the type MockProvider
-func (_mock *MockProvider) GetExportMode(ctx context.Context) (*exportModeStatus, error) {
-	ret := _mock.Called(ctx)
+func (_mock *MockProvider) GetExportMode(ctx context.Context, excludedDogus []string) (*exportModeStatus, error) {
+	ret := _mock.Called(ctx, excludedDogus)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetExportMode")
@@ -118,18 +118,18 @@ func (_mock *MockProvider) GetExportMode(ctx context.Context) (*exportModeStatus
 
 	var r0 *exportModeStatus
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context) (*exportModeStatus, error)); ok {
-		return returnFunc(ctx)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []string) (*exportModeStatus, error)); ok {
+		return returnFunc(ctx, excludedDogus)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context) *exportModeStatus); ok {
-		r0 = returnFunc(ctx)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []string) *exportModeStatus); ok {
+		r0 = returnFunc(ctx, excludedDogus)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*exportModeStatus)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = returnFunc(ctx)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, []string) error); ok {
+		r1 = returnFunc(ctx, excludedDogus)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -143,18 +143,24 @@ type MockProvider_GetExportMode_Call struct {
 
 // GetExportMode is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockProvider_Expecter) GetExportMode(ctx any) *MockProvider_GetExportMode_Call {
-	return &MockProvider_GetExportMode_Call{Call: _e.mock.On("GetExportMode", ctx)}
+//   - excludedDogus []string
+func (_e *MockProvider_Expecter) GetExportMode(ctx any, excludedDogus any) *MockProvider_GetExportMode_Call {
+	return &MockProvider_GetExportMode_Call{Call: _e.mock.On("GetExportMode", ctx, excludedDogus)}
 }
 
-func (_c *MockProvider_GetExportMode_Call) Run(run func(ctx context.Context)) *MockProvider_GetExportMode_Call {
+func (_c *MockProvider_GetExportMode_Call) Run(run func(ctx context.Context, excludedDogus []string)) *MockProvider_GetExportMode_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
+		var arg1 []string
+		if args[1] != nil {
+			arg1 = args[1].([]string)
+		}
 		run(
 			arg0,
+			arg1,
 		)
 	})
 	return _c
@@ -165,7 +171,7 @@ func (_c *MockProvider_GetExportMode_Call) Return(exportModeStatusMoqParam *expo
 	return _c
 }
 
-func (_c *MockProvider_GetExportMode_Call) RunAndReturn(run func(ctx context.Context) (*exportModeStatus, error)) *MockProvider_GetExportMode_Call {
+func (_c *MockProvider_GetExportMode_Call) RunAndReturn(run func(ctx context.Context, excludedDogus []string) (*exportModeStatus, error)) *MockProvider_GetExportMode_Call {
 	_c.Call.Return(run)
 	return _c
 }

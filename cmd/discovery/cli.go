@@ -60,7 +60,7 @@ func Run(ctx context.Context, args []string, stdout io.Writer) error {
 		return writeOutput(stdout, result, opts.format, podSelectionRows)
 	}
 
-	result, err := discover.Inventory(ctx, namespace, opts.categories...)
+	result, err := discover.Inventory(ctx, namespace, discovery.WithCategories(opts.categories...))
 	if err != nil {
 		return fmt.Errorf("inventory namespace %q: %w", namespace, err)
 	}

@@ -16,27 +16,27 @@ func TestMigrationClaimCapacity(t *testing.T) {
 	excluded := fixtureDogu("skip", "ignored", doguv3.DoguApiVersionV3)
 	excluded.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "missing"}}
 	legacy := fixtureDogu("redmine", "redmine", "")
-	ctx := WithExcludedDogus(t.Context(), []string{"official/ignored"})
+	withoutIgnored := WithoutDogus("official/ignored")
 	reader := newDiscoveryFixture(t, legacy, data, excluded).discovery()
-	_, err := reader.Inventory(WithExcludedDogus(t.Context(), nil), fixtureNamespace)
+	_, err := reader.Inventory(t.Context(), fixtureNamespace, WithoutDogus())
 	require.ErrorIs(t, err, ErrMissingClaim)
-	inv, err := reader.Inventory(ctx, fixtureNamespace)
+	inv, err := reader.Inventory(t.Context(), fixtureNamespace, withoutIgnored)
 	require.NoError(t, err)
 	require.Len(t, inv.Claims, 1)
 	require.Equal(t, int64(20<<30), inv.Claims[0].CapacityBytes)
 
-	withoutLegacy := WithExcludedDogus(t.Context(), []string{"redmine", "skip"})
-	inv, err = reader.Inventory(withoutLegacy, fixtureNamespace)
+	withoutLegacy := WithoutDogus("redmine", "skip")
+	inv, err = reader.Inventory(t.Context(), fixtureNamespace, withoutLegacy)
 	require.NoError(t, err)
 	require.Empty(t, inv.Claims)
 
 	data.Status.Capacity = nil
 	reader = newDiscoveryFixture(t, legacy, data).discovery()
-	inv, err = reader.Inventory(ctx, fixtureNamespace)
+	inv, err = reader.Inventory(t.Context(), fixtureNamespace, withoutIgnored)
 	require.NoError(t, err)
 	require.Zero(t, inv.Claims[0].CapacityBytes)
 	excluded.Status.VolumeStatus[0].ClaimName = "redmine"
 	reader = newDiscoveryFixture(t, legacy, data, excluded).discovery()
-	_, err = reader.Inventory(ctx, fixtureNamespace)
+	_, err = reader.Inventory(t.Context(), fixtureNamespace, withoutIgnored)
 	require.ErrorIs(t, err, ErrConflictingOwnership)
 }

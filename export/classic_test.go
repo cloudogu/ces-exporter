@@ -80,7 +80,7 @@ func TestCGetExportMode(t *testing.T) {
 
 		provider := ClassicExportModeProvider{config: config, execClient: execClient}
 
-		mode, _ := provider.GetExportMode(context.Background())
+		mode, _ := provider.GetExportMode(context.Background(), nil)
 
 		require.Equal(t, false, mode.IsActive)
 	})
@@ -105,7 +105,7 @@ func TestCGetExportMode(t *testing.T) {
 
 		provider := ClassicExportModeProvider{config: config, execClient: execClient}
 
-		mode, _ := provider.GetExportMode(context.Background())
+		mode, _ := provider.GetExportMode(context.Background(), nil)
 
 		require.Equal(t, true, mode.IsActive)
 	})
@@ -117,7 +117,7 @@ func TestCGetExportMode(t *testing.T) {
 
 		provider := ClassicExportModeProvider{config: config, execClient: execClient}
 
-		_, err := provider.GetExportMode(context.Background())
+		_, err := provider.GetExportMode(context.Background(), nil)
 
 		require.Contains(t, "error getting dogu list: testerror", err.Error())
 	})
@@ -134,7 +134,7 @@ func TestCGetExportMode(t *testing.T) {
 
 		provider := ClassicExportModeProvider{config: config, execClient: execClient}
 
-		mode, _ := provider.GetExportMode(context.Background())
+		mode, _ := provider.GetExportMode(context.Background(), nil)
 
 		require.Equal(t, false, mode.IsActive)
 	})

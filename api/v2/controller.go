@@ -17,7 +17,7 @@ import (
 
 // exportModeReader reports whether the webhook export mode is ready.
 type exportModeReader interface {
-	Status(ctx context.Context) (export.ModeStatus, error)
+	Status(ctx context.Context, excludedDogus []string) (export.ModeStatus, error)
 }
 
 type resourceDiscovery interface {
@@ -56,8 +56,7 @@ func (c *Controller) Register(mux *http.ServeMux, auth func(http.HandlerFunc) ht
 
 // GetExportMode reports whether the export mode is ready and, if not, why.
 func (c *Controller) GetExportMode(w http.ResponseWriter, r *http.Request) {
-	ctx := discovery.WithExcludedDogus(r.Context(), r.URL.Query()["excludeDogu"])
-	status, err := c.exportModeReader.Status(ctx)
+	status, err := c.exportModeReader.Status(r.Context(), r.URL.Query()["excludeDogu"])
 	if err != nil {
 		core.InternalServerErrorResponse(w, err)
 		return
@@ -74,8 +73,7 @@ func (c *Controller) GetResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := discovery.WithExcludedDogus(r.Context(), r.URL.Query()["excludeDogu"])
-	inventory, err := c.discovery.Inventory(ctx, c.namespace)
+	inventory, err := c.discovery.Inventory(r.Context(), c.namespace, discovery.WithoutDogus(r.URL.Query()["excludeDogu"]...))
 	if err != nil {
 		errorResponse(w, err)
 		return

@@ -17,23 +17,57 @@ import (
 // lookup. Methods receive the request context for API reads. Callers discard
 // the query state on required read or validation failures.
 type query struct {
+	reader     *Reader
+	namespace  string
+	claims     map[string]*Claim
+	pvcs       map[string]*corev1.PersistentVolumeClaim
+	pvcsListed bool
+	workloads  map[ResourceRef]workload
+	workOwners map[ResourceRef]Owner
+
+	// categories are the requested ownership paths. Empty selects all.
+	categories []Category
+	// excludedDogus holds the short names of the Dogus to skip.
+	excludedDogus map[string]bool
+	// excludedClaims maps the PVCs of skipped Dogus to their CR names.
 	excludedClaims map[string]string
-	reader         *Reader
-	namespace      string
-	claims         map[string]*Claim
-	pvcs           map[string]*corev1.PersistentVolumeClaim
-	pvcsListed     bool
-	workloads      map[ResourceRef]workload
-	workOwners     map[ResourceRef]Owner
 
 	v2Owners    []ownerCandidate
 	v2Target    *ownerCandidate
 	v2Workloads map[Owner][]workload
 }
 
-// newQuery creates empty caches and claim state for a discovery in namespace.
-func (r *Reader) newQuery(namespace string) *query {
-	return &query{
+// QueryOption restricts a discovery query.
+type QueryOption func(*query)
+
+// WithCategories limits the query to the given categories. Without categories
+// the query considers all of them.
+func WithCategories(categories ...Category) QueryOption {
+	return func(q *query) {
+		q.categories = append(q.categories, categories...)
+	}
+}
+
+// WithoutDogus skips the Dogus with the given short or qualified names. Their
+// PVCs are neither read nor validated, but a selected owner that claims one of
+// them still causes ErrConflictingOwnership.
+func WithoutDogus(names ...string) QueryOption {
+	return func(q *query) {
+		if q.excludedDogus == nil {
+			q.excludedDogus = make(map[string]bool, len(names))
+		}
+		for _, name := range names {
+			if short := shortDoguName(name); short != "" {
+				q.excludedDogus[short] = true
+			}
+		}
+	}
+}
+
+// newQuery creates empty caches and claim state for a discovery in namespace
+// and applies the options.
+func (r *Reader) newQuery(namespace string, opts ...QueryOption) *query {
+	q := &query{
 		reader:     r,
 		namespace:  namespace,
 		claims:     map[string]*Claim{},
@@ -41,6 +75,11 @@ func (r *Reader) newQuery(namespace string) *query {
 		workloads:  map[ResourceRef]workload{},
 		workOwners: map[ResourceRef]Owner{},
 	}
+
+	for _, opt := range opts {
+		opt(q)
+	}
+	return q
 }
 
 // collectWorkloadClaims follows current workload references for V2 and Components.
