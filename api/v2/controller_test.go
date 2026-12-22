@@ -600,7 +600,7 @@ func TestResourcesWithClaimDiscovery(t *testing.T) {
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: testNamespace}}
 	pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}
 	server := apiFixture{crs: []runtime.Object{modern, excluded, pvc}}.start(t)
-	controller := NewController(testNamespace, discovery.New(server.cluster), nil, nil, nil)
+	controller := NewController(testNamespace, discovery.New(server.cluster), nil, nil, nil, nil)
 	request := func(url string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
 		controller.GetResources(rr, httptest.NewRequest(http.MethodGet, url, nil))
