@@ -17,7 +17,7 @@ import (
 
 // exportModeReader reports whether the webhook export mode is ready.
 type exportModeReader interface {
-	Status(ctx context.Context) (export.ModeStatus, error)
+	Status(ctx context.Context, excludedDogus []string) (export.ModeStatus, error)
 }
 
 type resourceDiscovery interface {
@@ -72,7 +72,7 @@ func (c *Controller) Register(mux *http.ServeMux, auth func(http.HandlerFunc) ht
 
 // GetExportMode reports whether the export mode is ready and, if not, why.
 func (c *Controller) GetExportMode(w http.ResponseWriter, r *http.Request) {
-	status, err := c.exportModeReader.Status(r.Context())
+	status, err := c.exportModeReader.Status(r.Context(), r.URL.Query()["excludeDogu"])
 	if err != nil {
 		core.InternalServerErrorResponse(w, err)
 		return
@@ -87,6 +87,24 @@ func (c *Controller) GetResources(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		errorResponse(w, err)
 		return
+	}
+
+	inventory, err := c.discovery.Inventory(r.Context(), c.namespace, discovery.WithoutDogus(r.URL.Query()["excludeDogu"]...))
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+
+	for i, owner := range resources {
+		claims := inventory.ClaimsOf(owner.Owner)
+		resources[i].PVCs = make([]discovery.ResourcePVC, len(claims))
+
+		for j, claim := range claims {
+			resources[i].PVCs[j] = discovery.ResourcePVC{
+				PVCName:       claim.PVCName,
+				CapacityBytes: claim.CapacityBytes,
+			}
+		}
 	}
 
 	core.JSON(w, http.StatusOK, resources)

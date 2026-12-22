@@ -11,9 +11,13 @@ import (
 
 	"github.com/cloudogu/ces-exporter/discovery"
 	"github.com/cloudogu/ces-exporter/internal/exportendpoint"
+	componentv1 "github.com/cloudogu/k8s-component-lib/api/v1"
+	doguv3 "github.com/cloudogu/k8s-dogu-lib/v3/api/v3beta1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -30,11 +34,12 @@ type ownerInventory struct {
 	claims []discovery.Claim
 }
 
-// Inventory selects the owners of the given categories, or all, with their claims.
-func (d ownerInventory) Inventory(_ context.Context, _ string, categories ...discovery.Category) (discovery.Inventory, error) {
+// Inventory selects all owners with their claims. Options are opaque outside of
+// discovery, so any option selects the V2 dogus, the only selection the provider makes.
+func (d ownerInventory) Inventory(_ context.Context, _ string, opts ...discovery.QueryOption) (discovery.Inventory, error) {
 	var inventory discovery.Inventory
 	for _, owner := range d.owners {
-		if len(categories) == 0 || slices.Contains(categories, owner.Category) {
+		if len(opts) == 0 || owner.Category == discovery.DoguV2 {
 			inventory.Owners = append(inventory.Owners, owner)
 			inventory.Claims = append(inventory.Claims, d.claimsOf(owner)...)
 		}
@@ -70,7 +75,7 @@ type fixedModeStatus struct {
 }
 
 // Status returns the fixed readiness result.
-func (m fixedModeStatus) Status(context.Context) (ModeStatus, error) {
+func (m fixedModeStatus) Status(context.Context, []string) (ModeStatus, error) {
 	return m.status, m.err
 }
 
@@ -157,7 +162,7 @@ func (s mnServer) selector(t *testing.T) map[string]string {
 
 func TestMultinodeGetExportMode(t *testing.T) {
 	t.Run("is active exactly when the readiness check reports active", func(t *testing.T) {
-		for state, body := range map[ModeState]string{ModeActive: `{"isActive":true}`, ModeInactive: `{"isActive":false}`} {
+		for state, body := range map[ModeState]string{ModeActive: `{"isActive":true}`, ModeInactive: `{"isActive":false,"reason":"any"}`} {
 			server := mnFixture{mode: fixedModeStatus{status: ModeStatus{State: state, Reason: "any"}}}.start(t)
 
 			rr := server.serve(http.MethodGet, "/export/mode")
@@ -174,6 +179,32 @@ func TestMultinodeGetExportMode(t *testing.T) {
 
 		assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	})
+}
+
+// TestMultinodeGetExportModeExcludesDogus covers the exclusion from the request
+// down to Discovery: a missing PVC of an excluded dogu does not block the mode.
+func TestMultinodeGetExportModeExcludesDogus(t *testing.T) {
+	require.NoError(t, doguv3.AddToScheme(scheme.Scheme))
+	require.NoError(t, componentv1.AddToScheme(scheme.Scheme))
+	broken := &doguv3.Dogu{ObjectMeta: metav1.ObjectMeta{Namespace: mnNamespace, Name: "broken"}}
+	broken.Spec.Name = "official/broken"
+	broken.Spec.DoguApiVersion = doguv3.DoguApiVersionV3
+	broken.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "missing"}}
+	config := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: mnNamespace, Name: "ces-exporter-webhook-config"},
+		Data:       map[string]string{"exportMode": "true"},
+	}
+	cluster := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(broken, config).Build()
+	discover := discovery.New(cluster)
+	provider := NewMultinodeExportModeProvider(mnNamespace, discover, cluster, NewModeCheck(mnNamespace, discover, cluster), nil)
+	server := mnServer{mux: http.NewServeMux(), cluster: cluster}
+	server.mux.HandleFunc("GET /export/mode", NewController(provider).GetExportMode)
+
+	rr := server.serve(http.MethodGet, "/export/mode")
+	assert.Contains(t, rr.Body.String(), `"isActive":false`)
+
+	rr = server.serve(http.MethodGet, "/export/mode?excludeDogu=other&excludeDogu=official%2Fbroken")
+	assert.JSONEq(t, `{"isActive":true}`, rr.Body.String())
 }
 
 func TestMultinodeSetExportDogu(t *testing.T) {

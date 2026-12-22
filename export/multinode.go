@@ -16,9 +16,10 @@ const (
 	cesLoadBalancer = "ces-loadbalancer"
 )
 
-// modeStatusReader reports whether every export Pod runs with an exporter sidecar.
+// modeStatusReader reports whether every export Pod runs with an exporter
+// sidecar, apart from the Pods of excluded dogus.
 type modeStatusReader interface {
-	Status(ctx context.Context) (ModeStatus, error)
+	Status(ctx context.Context, excludedDogus []string) (ModeStatus, error)
 }
 
 // endpointSelector points the exporter Service at the source Pod of an export
@@ -56,7 +57,7 @@ func (m MultinodeExportModeProvider) GetExportDogu(ctx context.Context) (*doguEx
 	}
 
 	selected := service.Spec.Selector[exportendpoint.LabelKey]
-	inventory, err := m.discovery.Inventory(ctx, m.namespace, discovery.DoguV2)
+	inventory, err := m.discovery.Inventory(ctx, m.namespace, discovery.WithCategories(discovery.DoguV2))
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +125,15 @@ func (m MultinodeExportModeProvider) endpointOfV2Dogu(ctx context.Context, doguN
 }
 
 // GetExportMode reports the export mode as active exactly when every export
-// Pod runs with an exporter sidecar.
-func (m MultinodeExportModeProvider) GetExportMode(ctx context.Context) (*exportModeStatus, error) {
-	status, err := m.mode.Status(ctx)
+// Pod runs with an exporter sidecar. It ignores the excluded dogus.
+func (m MultinodeExportModeProvider) GetExportMode(ctx context.Context, excludedDogus []string) (*exportModeStatus, error) {
+	status, err := m.mode.Status(ctx, excludedDogus)
 	if err != nil {
 		return nil, err
 	}
 
-	return &exportModeStatus{IsActive: status.State == ModeActive}, nil
+	if status.State == ModeActive {
+		return &exportModeStatus{IsActive: true}, nil
+	}
+	return &exportModeStatus{Reason: status.Reason}, nil
 }

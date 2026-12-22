@@ -126,7 +126,7 @@ func TestGetExportMode(t *testing.T) {
 		}
 
 		ep := NewMockProvider(t)
-		ep.EXPECT().GetExportMode(mock.Anything).Return(&exportMode, nil)
+		ep.EXPECT().GetExportMode(mock.Anything, mock.Anything).Return(&exportMode, nil)
 
 		mec := NewController(ep)
 
@@ -143,7 +143,7 @@ func TestGetExportMode(t *testing.T) {
 		require.NoError(t, err)
 
 		ep := NewMockProvider(t)
-		ep.EXPECT().GetExportMode(mock.Anything).Return(nil, fmt.Errorf("testerror"))
+		ep.EXPECT().GetExportMode(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("testerror"))
 
 		mec := NewController(ep)
 

@@ -56,7 +56,9 @@ type Inventory struct {
 // Claim describes a PVC and any discovered workloads that use it.
 type Claim struct {
 	ClaimKey
-	Workloads []ClaimWorkload `json:"workloads"`
+	// CapacityBytes is the confirmed storage capacity. Zero means unavailable.
+	CapacityBytes int64           `json:"capacityBytes,omitempty"`
+	Workloads     []ClaimWorkload `json:"workloads"`
 }
 
 // ClaimWorkload describes a workload and its references to a claim. Pod names

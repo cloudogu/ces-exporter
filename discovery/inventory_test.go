@@ -176,7 +176,7 @@ func TestDiscoverySkipsUnsupportedWorkloads(t *testing.T) {
 	f := newDiscoveryFixture(t, fixtureDogu("legacy", "legacy", ""), fixturePVC("legacy", nil), job, rs)
 	discover := f.discovery()
 
-	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, DoguV2)
+	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV2))
 	require.NoError(t, err)
 	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "legacy", "legacy"}, Workloads: []ClaimWorkload{}}}, inventory.Claims)
 	// Inventory needs the direct V2 PVC read and the two supported workload lists.
@@ -203,7 +203,7 @@ func TestInventoryDoguListError(t *testing.T) {
 	f := newDiscoveryFixture(t)
 	f.doguErr = errors.New("dogu list denied")
 
-	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
+	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV2))
 
 	require.ErrorIs(t, err, f.doguErr)
 	require.ErrorContains(t, err, "using v3beta1")
@@ -221,7 +221,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 		require.ErrorContains(t, err, "requires a namespace")
 		require.Zero(t, got)
 
-		got, err = discover.Inventory(t.Context(), fixtureNamespace, DoguV2, "invalid")
+		got, err = discover.Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV2, "invalid"))
 		require.ErrorContains(t, err, "unknown discovery category")
 		require.Zero(t, got)
 	})
@@ -232,7 +232,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 		f := newDiscoveryFixture(t, foreign, fixtureDogu("default-v2", "default-v2", ""), fixtureComponent("db", "db", "", true))
 		f.componentErr = errors.New("component API must not be used")
 
-		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV3, DoguV3)
+		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV3, DoguV3))
 
 		// Duplicate category input does not widen the scope or cause Kubernetes workload reads.
 		require.NoError(t, err)
@@ -242,7 +242,7 @@ func TestInventoryCategorySelection(t *testing.T) {
 
 	t.Run("invalid component", func(t *testing.T) {
 		f := newDiscoveryFixture(t, fixtureComponent("broken", "", "", true))
-		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, Component)
+		got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(Component))
 
 		// An eligible Component needs spec.name for workload selection.
 		require.ErrorContains(t, err, "missing spec.name")
@@ -286,7 +286,7 @@ func TestInventoryLegacyClaimFailures(t *testing.T) {
 			objects := append([]runtime.Object{fixtureDogu("legacy", "official/alias", "")}, tc.objects()...)
 			f := newDiscoveryFixture(t, objects...)
 
-			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
+			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV2))
 
 			// The sentinel identifies the failure, and owners collected earlier are discarded.
 			require.ErrorIs(t, err, tc.want)
@@ -318,7 +318,7 @@ func TestInventoryKubernetesReadFailures(t *testing.T) {
 			denied := errors.New("Kubernetes read denied")
 			f.readErrors[fixtureRead{tc.verb, tc.resource}] = denied
 
-			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV2)
+			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV2))
 
 			// Callers receive the original cause and the failed resource context.
 			require.ErrorIs(t, err, denied)

@@ -25,14 +25,49 @@ type query struct {
 	workloads  map[ResourceRef]workload
 	workOwners map[ResourceRef]Owner
 
+	// categories are the requested ownership paths. Empty selects all.
+	categories []Category
+	// excludedDogus holds the short names of the Dogus to skip.
+	excludedDogus map[string]bool
+	// excludedClaims maps the PVCs of skipped Dogus to their CR names.
+	excludedClaims map[string]string
+
 	v2Owners    []ownerCandidate
 	v2Target    *ownerCandidate
 	v2Workloads map[Owner][]workload
 }
 
-// newQuery creates empty caches and claim state for a discovery in namespace.
-func (r *Reader) newQuery(namespace string) *query {
-	return &query{
+// QueryOption restricts a discovery query.
+type QueryOption func(*query)
+
+// WithCategories limits the query to the given categories. Without categories
+// the query considers all of them.
+func WithCategories(categories ...Category) QueryOption {
+	return func(q *query) {
+		q.categories = append(q.categories, categories...)
+	}
+}
+
+// WithoutDogus skips the Dogus with the given short or qualified names. Their
+// PVCs are neither read nor validated, but a selected owner that claims one of
+// them still causes ErrConflictingOwnership.
+func WithoutDogus(names ...string) QueryOption {
+	return func(q *query) {
+		if q.excludedDogus == nil {
+			q.excludedDogus = make(map[string]bool, len(names))
+		}
+		for _, name := range names {
+			if short := shortDoguName(name); short != "" {
+				q.excludedDogus[short] = true
+			}
+		}
+	}
+}
+
+// newQuery creates empty caches and claim state for a discovery in namespace
+// and applies the options.
+func (r *Reader) newQuery(namespace string, opts ...QueryOption) *query {
+	q := &query{
 		reader:     r,
 		namespace:  namespace,
 		claims:     map[string]*Claim{},
@@ -40,6 +75,11 @@ func (r *Reader) newQuery(namespace string) *query {
 		workloads:  map[ResourceRef]workload{},
 		workOwners: map[ResourceRef]Owner{},
 	}
+
+	for _, opt := range opts {
+		opt(q)
+	}
+	return q
 }
 
 // collectWorkloadClaims follows current workload references for V2 and Components.
@@ -294,6 +334,11 @@ func (claim *Claim) addWorkload(work workload, pvc *corev1.PersistentVolumeClaim
 // inventoryClaim returns the existing entry for a file-backed PVC or creates
 // one with an empty workload list. It rejects conflicting ownership and block mode.
 func (q *query) inventoryClaim(key ClaimKey, pvc *corev1.PersistentVolumeClaim) (*Claim, error) {
+	if other, ok := q.excludedClaims[key.PVCName]; ok {
+		return nil, fmt.Errorf("%w: PVC %q is claimed by %s %q and excluded dogu %q",
+			ErrConflictingOwnership, key.PVCName, key.OwnerType, key.OwnerName, other)
+	}
+
 	if pvc.Spec.VolumeMode != nil && *pvc.Spec.VolumeMode == corev1.PersistentVolumeBlock {
 		return nil, fmt.Errorf("%w: PVC %q for %s %q", ErrUnsupportedBlockPVC, pvc.Name, key.OwnerType, key.OwnerName)
 	}
@@ -305,6 +350,13 @@ func (q *query) inventoryClaim(key ClaimKey, pvc *corev1.PersistentVolumeClaim) 
 		return claim, nil
 	}
 	claim := &Claim{ClaimKey: key, Workloads: []ClaimWorkload{}}
+
+	capacity := pvc.Status.Capacity.Storage()
+	if capacity.Sign() > 0 && capacity.CmpInt64(1<<63-1) <= 0 {
+		claim.CapacityBytes = capacity.Value()
+	}
+
 	q.claims[key.PVCName] = claim
+
 	return claim, nil
 }

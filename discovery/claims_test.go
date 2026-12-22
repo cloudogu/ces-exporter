@@ -32,7 +32,7 @@ func TestComponentMountedClaimsUseBackupScope(t *testing.T) {
 		fixturePVC("other-data", marker), fixturePVC("data-other-store-0", marker))
 	discover := f.discovery()
 
-	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, Component)
+	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, WithCategories(Component))
 	require.NoError(t, err)
 	key := ClaimKey{OwnerComponent, "database-cr", "data"}
 	require.Equal(t, []Claim{{ClaimKey: key, Workloads: []ClaimWorkload{
@@ -54,7 +54,7 @@ func TestInventoryV3ClaimWithoutWorkload(t *testing.T) {
 	dogu.Status.VolumeStatus = []doguv3.VolumeStatus{{ClaimName: "retained"}}
 	f := newDiscoveryFixture(t, dogu, fixturePVC("retained", nil), fixturePVC("unlisted", map[string]string{doguNameLabel: "db"}))
 
-	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, DoguV3)
+	got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(DoguV3))
 	require.NoError(t, err)
 	require.Equal(t, []Claim{{ClaimKey: ClaimKey{OwnerDogu, "db", "retained"}, Workloads: []ClaimWorkload{}}}, got.Claims)
 	require.Equal(t, []fixtureRead{{"get", "persistentvolumeclaims"}}, f.reads)
@@ -91,7 +91,7 @@ func TestInventoryTemplateClaimFailures(t *testing.T) {
 			}
 			f := newDiscoveryFixture(t, objects...)
 
-			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, Component)
+			got, err := f.discovery().Inventory(t.Context(), fixtureNamespace, WithCategories(Component))
 
 			// A retained claim cannot satisfy or hide a failure in the desired replica range.
 			require.ErrorIs(t, err, tc.want)
@@ -114,7 +114,7 @@ func TestTemplateClaimReadFailures(t *testing.T) {
 	f.readErrors[fixtureRead{"list", "persistentvolumeclaims"}] = denied
 	discover := f.discovery()
 
-	got, err := discover.Inventory(t.Context(), fixtureNamespace, Component)
+	got, err := discover.Inventory(t.Context(), fixtureNamespace, WithCategories(Component))
 	require.ErrorIs(t, err, denied)
 	require.ErrorContains(t, err, "list PVCs")
 	require.ErrorContains(t, err, "claim template \"data\"")
@@ -175,7 +175,7 @@ func TestComponentReadFailure(t *testing.T) {
 	f.componentErr = errors.New("component read denied")
 	discover := f.discovery()
 
-	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, Component)
+	inventory, err := discover.Inventory(t.Context(), fixtureNamespace, WithCategories(Component))
 	require.ErrorIs(t, err, f.componentErr)
 	require.ErrorContains(t, err, "list migration Components")
 	require.Zero(t, inventory)

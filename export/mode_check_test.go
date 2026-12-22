@@ -40,7 +40,7 @@ func (f modeFixture) status(t *testing.T) ModeStatus {
 	}
 	check := NewModeCheck(modeNamespace, discover, cluster)
 
-	status, err := check.Status(t.Context())
+	status, err := check.Status(t.Context(), nil)
 	require.NoError(t, err)
 	return status
 }
@@ -51,7 +51,7 @@ type failingDiscovery struct {
 	err error
 }
 
-func (d failingDiscovery) Inventory(context.Context, string, ...discovery.Category) (discovery.Inventory, error) {
+func (d failingDiscovery) Inventory(context.Context, string, ...discovery.QueryOption) (discovery.Inventory, error) {
 	return discovery.Inventory{}, d.err
 }
 

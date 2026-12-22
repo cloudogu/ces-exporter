@@ -75,6 +75,7 @@ func (q *query) owners(ctx context.Context, selected selection) ([]ownerCandidat
 		if err != nil {
 			return nil, err
 		}
+		dogus = q.filterDogus(dogus)
 		if selected[DoguV3] {
 			owners = append(owners, q.ownersV3(dogus)...)
 		}
@@ -99,6 +100,33 @@ type doguResource struct {
 	shortName    string
 	version      doguv3api.DoguApiVersion
 	volumeStatus []doguv3api.VolumeStatus
+}
+
+// filterDogus removes the Dogus excluded from the query. It keeps ownership
+// evidence for shared claims without reading or validating the PVCs
+// belonging only to excluded Dogus.
+func (q *query) filterDogus(dogus []doguResource) []doguResource {
+	if len(q.excludedDogus) == 0 {
+		return dogus
+	}
+
+	q.excludedClaims = make(map[string]string)
+
+	return slices.DeleteFunc(dogus, func(dogu doguResource) bool {
+		if !q.excludedDogus[dogu.name] && !q.excludedDogus[dogu.shortName] {
+			return false
+		}
+
+		if dogu.version == doguv3api.DoguApiVersionV3 {
+			for _, volume := range dogu.volumeStatus {
+				q.excludedClaims[volume.ClaimName] = dogu.name
+			}
+		} else {
+			q.excludedClaims[dogu.name] = dogu.name
+		}
+
+		return true
+	})
 }
 
 // listDogus reads the fields needed to identify and classify Dogu CRs.
@@ -129,15 +157,15 @@ func shortDoguName(name string) string {
 // Inventory collects eligible owners and claims. It looks up each V2 Dogu's
 // data PVC by the CR name, uses volumeStatus for V3, and follows labeled
 // workloads for Components. Read or validation errors discard the inventory.
-func (r *Reader) Inventory(ctx context.Context, namespace string, categories ...Category) (Inventory, error) {
-	selected, err := selectCategories(categories)
+func (r *Reader) Inventory(ctx context.Context, namespace string, opts ...QueryOption) (Inventory, error) {
+	query := r.newQuery(namespace, opts...)
+	selected, err := selectCategories(query.categories)
 	if err != nil {
 		return Inventory{}, err
 	}
 	if namespace == "" {
 		return Inventory{}, fmt.Errorf("discovery requires a namespace")
 	}
-	query := r.newQuery(namespace)
 	owners, err := query.owners(ctx, selected)
 	if err != nil {
 		return Inventory{}, err
